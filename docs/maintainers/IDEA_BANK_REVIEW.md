@@ -1,6 +1,6 @@
 # Idea bank review
 
-Classification of the 100-item orchestration idea bank against what the fork actually does (branch `orchestration`, 2026-09-25). "Adopted" means implemented as described, "adapted" means implemented in a different or narrower form, and "deferred" items are on the roadmap in `CHECKPOINT_HANDOFF.md`.
+Classification of the 100-item orchestration idea bank against what the fork actually does (branch `orchestration`, 2026-09-25). "Adopted" means implemented as described, "adapted" means implemented in a different or narrower form, and "deferred" items are on the roadmap in `docs/maintainers/CHECKPOINT_HANDOFF.md`.
 
 | # | Idea | Disposition | Where / why |
 | --- | --- | --- | --- |

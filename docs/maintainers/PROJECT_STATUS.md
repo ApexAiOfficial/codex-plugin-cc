@@ -51,7 +51,7 @@ Per-repository state lives under `$CLAUDE_PLUGIN_DATA/state/<repo-slug>-<hash>/`
 - Sandbox preflight measured against the real sandbox, with host-vs-sandbox differences reported.
 - Concurrent ticket cap (default 3, `setup --max-parallel`) and ownership-overlap warnings at dispatch.
 - Evidence capture on turns: commands, exit codes, durations, token usage, model, subagent count.
-- Transport/broker substrate hardened against the open upstream defect backlog; see `UPSTREAM_AUDIT.md`:
+- Transport/broker substrate hardened against the open upstream defect backlog; see `docs/UPSTREAM_AUDIT.md`:
   - bounded RPCs, and a turn watchdog that probes `thread/read` instead of timing out on silence
   - zombie-broker exit, thread unsubscribe on disconnect, serialized broker acquisition that never kills a live broker
   - busy-aware SessionEnd shutdown and broker idle exit
@@ -74,7 +74,7 @@ Per-repository state lives under `$CLAUDE_PLUGIN_DATA/state/<repo-slug>-<hash>/`
 
 ## Incomplete / next
 
-The ordered plan is in `CHECKPOINT_HANDOFF.md` ("Next-work order"). In order:
+The ordered plan is in `docs/maintainers/CHECKPOINT_HANDOFF.md` ("Next-work order"). In order:
 - delegation metrics, only after real usage
 - optional: foreground `/codex:rescue` through durable jobs (#738)
 
@@ -110,11 +110,11 @@ The ordered plan is in `CHECKPOINT_HANDOFF.md` ("Next-work order"). In order:
 
 ## Validation status
 
-At the most recent commit on `orchestration` (see `CHECKPOINT_HANDOFF.md` for the exact SHA and results):
+At the most recent commit on `orchestration` (see `docs/maintainers/CHECKPOINT_HANDOFF.md` for the exact SHA and results):
 - `npm test`: 240 tests passing. Suites: upstream-derived runtime/commands/git/state, `orchestration`, `orchestration-units`, `substrate`, `worktree-safety`, `stock-runtime`.
 - `npm run build` (tsc check): passes.
 - A full test run leaves no stray processes and no temp or state dirs (measured).
-- Live plugin check in an interactive Claude Code 2.1.280 session: the ledger, the Stop nudge, the monitor notification, and `/codex:doctor` all pass (`RUNBOOK.md` → "Live plugin check").
+- Live plugin check in an interactive Claude Code 2.1.280 session: the ledger, the Stop nudge, the monitor notification, and `/codex:doctor` all pass (`docs/maintainers/RUNBOOK.md` → "Live plugin check").
 - Dogfooded against real Codex CLI 0.144.1 with 5 tickets: 1 review, 3 implement, and 1 implement that went through two rejection→followup cycles. The dogfood covered integrate, verify, a monitor notification, the resume fallback, and close/purge. Every accepted change passed independent verification outside the sandbox.
 
 ## Runtime assumptions

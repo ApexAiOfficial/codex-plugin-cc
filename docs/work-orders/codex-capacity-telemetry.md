@@ -1,6 +1,6 @@
 # Work order: Codex capacity telemetry (implemented)
 
-Status: **implemented and accepted on 2026-09-26**: feature `4cc5432`; review resolutions `885f805`, `8a11734`, `a8e8ebc`, `a15d8c3`, `f845f52`, `a95a323`; see `CHECKPOINT_HANDOFF.md`. This file remains the specification. It condenses the human's original work order; every requirement is kept. The recon notes at the end are historical: the semantics were then verified in the Codex source, and the result is in the header of `plugins/codex/scripts/lib/capacity.mjs`.
+Status: **implemented and accepted on 2026-09-26**: feature `4cc5432`; review resolutions `885f805`, `8a11734`, `a8e8ebc`, `a15d8c3`, `f845f52`, `a95a323`; see `docs/maintainers/CHECKPOINT_HANDOFF.md`. This file remains the specification. It condenses the human's original work order; every requirement is kept. The recon notes at the end are historical: the semantics were then verified in the Codex source, and the result is in the header of `plugins/codex/scripts/lib/capacity.mjs`.
 
 ## Goal
 
@@ -140,7 +140,7 @@ The work is accepted when all of these hold:
 - The machine interface is stable, `status --json` shows capacity, and the human status stays concise.
 - Both the broker and direct-worker paths work, and a write failure cannot break work.
 - State is concurrency-safe and bounded.
-- Everything else stays green, the docs are updated, the independent review is resolved, the full suite, build, and doctor pass, and a clean checkpoint is pushed. `CHECKPOINT_HANDOFF.md` records the schema and interface, the semantics, the test and validation results, the review result, and any limitations.
+- Everything else stays green, the docs are updated, the independent review is resolved, the full suite, build, and doctor pass, and a clean checkpoint is pushed. `docs/maintainers/CHECKPOINT_HANDOFF.md` records the schema and interface, the semantics, the test and validation results, the review result, and any limitations.
 
 ## Recon notes from 2026-09-25 (read-only, before deferral)
 

@@ -1,13 +1,11 @@
-# Codex plugin for Claude Code
+# Codex plugin for Claude Code (maintained fork)
 
-Use Codex from inside Claude Code for code reviews or to delegate tasks to Codex.
+Use Codex from inside Claude Code for code reviews, to delegate tasks, or to run Codex as a parallel engineer that Claude leads.
 
 This plugin is for Claude Code users who want an easy way to start using Codex from the workflow
 they already have.
 
-<video src="./docs/plugin-demo.webm" controls muted playsinline autoplay></video>
-
-> **About this fork.** [ApexAiOfficial/codex-plugin-cc](https://github.com/ApexAiOfficial/codex-plugin-cc), on branch `orchestration`, extends the plugin so Claude can run Codex as a durable, parallel peer engineer. It also hardens the runtime against the open upstream defect backlog. Everything below still applies; the additions are summarized in [Fork: Codex as a parallel engineer](#fork-codex-as-a-parallel-engineer). Project state: [`PROJECT_STATUS.md`](./PROJECT_STATUS.md), [`UPSTREAM_AUDIT.md`](./UPSTREAM_AUDIT.md).
+> **A maintained fork.** This is ApexAiOfficial's maintained fork of [openai/codex-plugin-cc](https://github.com/openai/codex-plugin-cc), the Codex plugin for Claude Code, released under the Apache License 2.0. It is not an OpenAI product, and OpenAI does not endorse or support it. As of December 2026, upstream's last change was on 2026-07-08, and it has a large open backlog of issues and pull requests. This fork keeps the plugin working and fixes defects from that backlog: [`docs/UPSTREAM_AUDIT.md`](./docs/UPSTREAM_AUDIT.md) records each upstream issue checked, how it was resolved, and the fix's commit and regression test. It also adds a way for Claude to run Codex as a parallel engineer: durable tickets, isolated worktrees with a safe merge-back, independent evidence checks and capacity telemetry (see [Fork: Codex as a parallel engineer](#fork-codex-as-a-parallel-engineer)). It is a drop-in replacement: the marketplace and plugin names (`openai-codex`, `codex`) are unchanged, so commands and settings carry over. Report problems in this repository's [Issues](https://github.com/ApexAiOfficial/codex-plugin-cc/issues).
 
 ## What You Get
 
@@ -42,7 +40,7 @@ Environment variables:
 | `CODEX_COMPANION_BROKER_IDLE_MS` | `1800000` | Idle time after which the shared broker exits |
 | `CODEX_COMPANION_CAPACITY_FILE` | `<plugin data>/state/capacity.json` | Where capacity telemetry is persisted |
 
-Diagnose runtime health (Codex version skew, broker, workers, tickets, worktrees) with `/codex:doctor`. Operating and recovery procedures are in [`RUNBOOK.md`](./RUNBOOK.md).
+Diagnose runtime health (Codex version skew, broker, workers, tickets, worktrees) with `/codex:doctor`. The maintainers' operating and recovery procedures are in [`docs/maintainers/RUNBOOK.md`](./docs/maintainers/RUNBOOK.md).
 
 To try the fork without replacing an installed upstream plugin, run `claude --plugin-dir /path/to/codex-plugin-cc/plugins/codex`.
 
@@ -57,8 +55,10 @@ To try the fork without replacing an installed upstream plugin, run `claude --pl
 Add the marketplace in Claude Code:
 
 ```bash
-/plugin marketplace add openai/codex-plugin-cc
+/plugin marketplace add ApexAiOfficial/codex-plugin-cc
 ```
+
+The fork keeps upstream's marketplace name (`openai-codex`). If you already added the upstream marketplace, remove it first with `/plugin marketplace remove openai-codex`.
 
 Install the plugin:
 
@@ -351,3 +351,9 @@ Yes. If you already use Codex, the plugin picks up the same [configuration](#com
 Yes. Because the plugin uses your local Codex CLI, your existing sign-in method and config still apply.
 
 If you need to point the built-in OpenAI provider at a different endpoint, set `openai_base_url` in your [Codex config](https://developers.openai.com/codex/config-advanced/#config-and-state-locations).
+
+## Maintenance, license and credit
+
+This fork is maintained by [ApexAiOfficial](https://github.com/ApexAiOfficial). Report bugs and ask questions in [Issues](https://github.com/ApexAiOfficial/codex-plugin-cc/issues); pull requests are welcome. Maintainer notes (project status, the runbook, checkpoint records) are in [`docs/maintainers/`](./docs/maintainers/).
+
+The plugin was created by OpenAI and is licensed under the [Apache License 2.0](./LICENSE); see [`NOTICE`](./NOTICE). OpenAI and Codex are trademarks of OpenAI; this fork uses the names only to say what it works with.

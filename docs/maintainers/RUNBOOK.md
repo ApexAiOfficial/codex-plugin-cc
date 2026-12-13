@@ -165,7 +165,7 @@ A corrupt `state.json` is moved aside to `state.json.corrupt-<ts>` and the job i
 
 ```bash
 git status                     # make sure nothing uncommitted matters
-git fetch origin && git reset --hard <checkpoint-sha>   # checkpoints are listed in CHECKPOINT_HANDOFF.md / git log
+git fetch origin && git reset --hard <checkpoint-sha>   # checkpoints are listed in docs/maintainers/CHECKPOINT_HANDOFF.md / git log
 ```
 
 Checking out `main` returns the plugin source to upstream behavior. The installed marketplace plugin is unaffected by this branch.

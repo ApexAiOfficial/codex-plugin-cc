@@ -1,6 +1,6 @@
 # Checkpoint handoff
 
-Operational recovery notes. This file is overwritten at each safe checkpoint; git history keeps the earlier versions. `PROJECT_STATUS.md` describes the system, `UPSTREAM_AUDIT.md` holds defect evidence, `IDEA_BANK_REVIEW.md` classifies the idea bank, and `RUNBOOK.md` holds validated procedures.
+Operational recovery notes. This file is overwritten at each safe checkpoint; git history keeps the earlier versions. `docs/maintainers/PROJECT_STATUS.md` describes the system, `docs/UPSTREAM_AUDIT.md` holds defect evidence, `docs/maintainers/IDEA_BANK_REVIEW.md` classifies the idea bank, and `docs/maintainers/RUNBOOK.md` holds validated procedures.
 
 ## Current checkpoint — 2026-09-26 (Codex capacity telemetry accepted)
 
@@ -119,4 +119,4 @@ cx() { node "$CODEX_COMPANION" "$@"; }
 - Restore this checkpoint: `git fetch origin && git checkout orchestration && git reset --hard origin/orchestration`. Check `git status` first.
 - Disable capacity telemetry's effect on status: it is advisory; delete the capacity file if it is suspect. The code paths fail open.
 - Return to upstream behavior: check out `main`. The installed marketplace plugin (`codex@openai-codex` 1.0.6) is unaffected.
-- Stray test processes after an interrupted run: `RUNBOOK.md` → "Validate a change".
+- Stray test processes after an interrupted run: `docs/maintainers/RUNBOOK.md` → "Validate a change".
