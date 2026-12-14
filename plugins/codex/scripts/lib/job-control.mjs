@@ -190,7 +190,8 @@ export function readStoredJob(workspaceRoot, jobId) {
   return readJobFile(jobFile);
 }
 
-function matchJobReference(jobs, reference, predicate = () => true) {
+/** The job a reference names among `jobs` matching `predicate`, or null; throws only when ambiguous. */
+function findJobByReference(jobs, reference, predicate = () => true) {
   const filtered = jobs.filter(predicate);
   if (!reference) {
     return filtered[0] ?? null;
@@ -202,14 +203,18 @@ function matchJobReference(jobs, reference, predicate = () => true) {
   }
 
   const prefixMatches = filtered.filter((job) => job.id.startsWith(reference));
-  if (prefixMatches.length === 1) {
-    return prefixMatches[0];
-  }
   if (prefixMatches.length > 1) {
     throw new Error(`Job reference "${reference}" is ambiguous. Use a longer job id.`);
   }
+  return prefixMatches[0] ?? null;
+}
 
-  throw new Error(`No job found for "${reference}". Run /codex:status to list known jobs.`);
+function matchJobReference(jobs, reference, predicate = () => true) {
+  const found = findJobByReference(jobs, reference, predicate);
+  if (!found && reference) {
+    throw new Error(`No job found for "${reference}". Run /codex:status to list known jobs.`);
+  }
+  return found;
 }
 
 export function buildStatusSnapshot(cwd, options = {}) {
@@ -283,8 +288,12 @@ export function buildSingleJobSnapshot(cwd, reference, options = {}) {
 
 export function resolveResultJob(cwd, reference) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
+  // A job whose worker died reads as failed, not as running forever (#540).
+  reconcileActiveJobs(workspaceRoot);
   const jobs = sortJobsNewestFirst(reference ? listJobs(workspaceRoot) : filterJobsForCurrentSession(listJobs(workspaceRoot)));
-  const selected = matchJobReference(
+  // Look among finished jobs first, then active ones: a reference to a running job must reach the
+  // "still running" answer instead of failing the finished-only lookup with "No job found" (#540).
+  const selected = findJobByReference(
     jobs,
     reference,
     (job) => job.status === "completed" || job.status === "failed" || job.status === "cancelled"
@@ -294,13 +303,13 @@ export function resolveResultJob(cwd, reference) {
     return { workspaceRoot, job: selected };
   }
 
-  const active = matchJobReference(jobs, reference, (job) => job.status === "queued" || job.status === "running");
+  const active = findJobByReference(jobs, reference, (job) => job.status === "queued" || job.status === "running");
   if (active) {
     throw new Error(`Job ${active.id} is still ${active.status}. Check /codex:status and try again once it finishes.`);
   }
 
   if (reference) {
-    throw new Error(`No finished job found for "${reference}". Run /codex:status to inspect active jobs.`);
+    throw new Error(`No job found for "${reference}". Run /codex:status to list known jobs.`);
   }
 
   throw new Error("No finished Codex jobs found for this repository yet.");

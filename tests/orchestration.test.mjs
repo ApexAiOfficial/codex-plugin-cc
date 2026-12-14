@@ -124,6 +124,43 @@ test("a corrupt state index is quarantined and rebuilt from job files", () => {
   assert.ok(fs.readdirSync(stateDir).some((name) => name.startsWith("state.json.corrupt-")));
 });
 
+// Regression (#540): `result <job-id>` for a running job threw "No job found" (the lookup was
+// limited to finished jobs) before reaching its own "still running" branch, and it never
+// reconciled a job whose worker had died.
+test("result for a running job says it is still running, and a dead worker's job is reconciled first", async (t) => {
+  const workspace = makeTempDir();
+  const stateDir = resolveStateDir(workspace);
+  fs.mkdirSync(path.join(stateDir, "jobs"), { recursive: true });
+  const live = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  t.after(() => live.kill("SIGKILL"));
+  const dead = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
+  await new Promise((resolve) => dead.on("exit", resolve));
+  const base = { title: "Codex Task", jobClass: "task", status: "running", createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z" };
+  const jobs = [
+    { ...base, id: "task-live", pid: live.pid },
+    { ...base, id: "task-lost", pid: dead.pid },
+    { ...base, id: "task-done", status: "completed", completedAt: "2026-01-01T00:01:00.000Z", result: { rawOutput: "all done" } }
+  ];
+  for (const job of jobs) {
+    fs.writeFileSync(path.join(stateDir, "jobs", `${job.id}.json`), JSON.stringify(job));
+  }
+  fs.writeFileSync(path.join(stateDir, "state.json"), JSON.stringify({ version: 2, config: {}, jobs }));
+
+  for (const reference of ["task-live", "task-li"]) {
+    const running = companion(["result", reference], { cwd: workspace });
+    assert.notEqual(running.status, 0);
+    assert.match(running.stderr, /Job task-live is still running/);
+    assert.doesNotMatch(running.stderr, /No job found/);
+  }
+  const lost = companionJson(["result", "task-lost"], { cwd: workspace });
+  assert.equal(lost.job.status, "failed");
+  assert.equal(lost.job.failureKind, "worker-lost");
+  assert.match(companion(["result", "task-done"], { cwd: workspace }).stdout, /all done/);
+  const missing = companion(["result", "task-none"], { cwd: workspace });
+  assert.notEqual(missing.status, 0);
+  assert.match(missing.stderr, /No job found for "task-none"/);
+});
+
 test("jobs whose worker died are reconciled as worker-lost instead of running forever", () => {
   const workspace = makeTempDir();
   const stateDir = resolveStateDir(workspace);

@@ -351,6 +351,32 @@ function appServerPids(since) {
   return fake.entries().slice(since).filter((entry) => entry.event === "start").map((entry) => entry.pid);
 }
 
+// Regression (#540): with two sessions on one workspace, ending one of them must not kill the
+// other's turn. (The ifIdle shutdown landed in 1.1.0; this covers the whole path through the real
+// SessionEnd hook and the shared broker.)
+test("ending one session while another session's turn streams through the broker leaves that turn running", (t) =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "silent-but-active" }, async () => {
+    const dir = repo();
+    shutDownBrokerAfter(t, dir);
+    const before = fake.entries().length;
+    const turn = runAppServerTurn(dir, { prompt: "long work", sandbox: "read-only" });
+    await waitFor(() => turnStarts(before).length > 0);
+    const session = loadBrokerSession(dir);
+    assert.ok(session, "the turn runs through the shared broker");
+    const ended = await runSessionEndHook(dir);
+    assert.equal(ended.status, 0, ended.stderr);
+    assert.equal(isProcessAlive(session.pid), true, "the busy broker declined the shutdown");
+    assert.deepEqual(loadBrokerSession(dir), session, "its record was kept");
+    const result = await turn;
+    assert.equal(result.status, 0);
+    assert.equal(result.finalMessage, "finished after a quiet period");
+    // Once nobody uses it, the next SessionEnd stops it and clears its record.
+    const again = await runSessionEndHook(dir);
+    assert.equal(again.status, 0, again.stderr);
+    await waitFor(() => !isProcessAlive(session.pid));
+    assert.equal(loadBrokerSession(dir), null);
+  }));
+
 // Regression (#706): a thread/resume answered after its client disconnected was claimed for a
 // closed socket (a no-op), so nothing ever unsubscribed it.
 test("a thread resumed for a client that left before the answer is still released", (t) =>
