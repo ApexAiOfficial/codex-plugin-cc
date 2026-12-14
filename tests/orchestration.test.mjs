@@ -67,41 +67,87 @@ function readTicketRecord(repo, id) {
 // ------------------------------------------------------------------------------------------
 // State robustness
 
+// Regression (#458): five writers race on one state index. The test pins down exactly which jobs
+// survive the 50-job cap and that every survivor keeps its job file and its log.
 test("concurrent writers never lose jobs or delete each other's job files", async () => {
   const workspace = makeTempDir();
-  const writer = path.join(makeTempDir(), "writer.mjs");
+  const scratch = makeTempDir();
+  const writer = path.join(scratch, "writer.mjs");
   fs.writeFileSync(
     writer,
     `import fs from "node:fs";
 const { upsertJob, writeJobFile, resolveJobLogFile } = await import(${JSON.stringify(STATE_LIB)});
-const [ws, id] = process.argv.slice(2);
-for (let i = 0; i < 15; i += 1) {
-  const jobId = id + "-" + i;
+const [ws, prefix, from, count, report] = process.argv.slice(2);
+const written = [];
+for (let i = Number(from); i < Number(from) + Number(count); i += 1) {
+  const jobId = prefix + "-" + String(i).padStart(2, "0");
   const logFile = resolveJobLogFile(ws, jobId);
-  fs.writeFileSync(logFile, "log\\n");
+  fs.writeFileSync(logFile, jobId + " log\\n");
   writeJobFile(ws, jobId, { id: jobId });
   upsertJob(ws, { id: jobId, status: "completed", logFile, updatedAt: new Date().toISOString() });
-  upsertJob(ws, { id: jobId, phase: "done" });
+  const state = upsertJob(ws, { id: jobId, phase: "done" });
+  written.push({ id: jobId, updatedAt: state.jobs.find((job) => job.id === jobId)?.updatedAt ?? null });
 }
+fs.writeFileSync(report, JSON.stringify(written));
 `
   );
-  await Promise.all(
-    Array.from({ length: 5 }, (_, index) =>
-      new Promise((resolve, reject) => {
-        const child = spawn(process.execPath, [writer, workspace, `w${index}`], { stdio: "inherit", env: process.env });
-        child.on("exit", (code) => (code === 0 ? resolve() : reject(new Error(`writer exited ${code}`))));
-      })
-    )
-  );
-  const state = JSON.parse(fs.readFileSync(resolveStateFile(workspace), "utf8"));
-  // 75 finished jobs against a 50-job cap: exactly 50 survive, each with its files intact.
-  assert.equal(state.jobs.length, 50);
-  for (const job of state.jobs) {
-    assert.equal(fs.existsSync(resolveJobFile(workspace, job.id)), true, `${job.id} lost its job file`);
-    assert.equal(job.phase, "done");
+  let round = 0;
+  const runWriters = async (from, count) => {
+    round += 1;
+    const reports = await Promise.all(
+      Array.from({ length: 5 }, (_, index) =>
+        new Promise((resolve, reject) => {
+          const report = path.join(scratch, `report-${round}-${index}.json`);
+          const child = spawn(process.execPath, [writer, workspace, `w${index}`, String(from), String(count), report], { stdio: "inherit", env: process.env });
+          child.on("exit", (code) => (code === 0 ? resolve(JSON.parse(fs.readFileSync(report, "utf8"))) : reject(new Error(`writer exited ${code}`))));
+        })
+      )
+    );
+    return reports.flat();
+  };
+  const jobsDir = path.join(resolveStateDir(workspace), "jobs");
+  const filesWith = (suffix) =>
+    fs.readdirSync(jobsDir).filter((name) => name.endsWith(suffix)).map((name) => name.slice(0, -suffix.length)).sort();
+  const readIndex = () => JSON.parse(fs.readFileSync(resolveStateFile(workspace), "utf8")).jobs;
+  const ids = (entries) => entries.map((entry) => entry.id).sort();
+
+  // Below the cap (5 writers x 8 = 40 jobs): every job survives, with its index entry, job file and log.
+  const first = await runWriters(0, 8);
+  assert.equal(first.length, 40);
+  assert.deepEqual(ids(readIndex()), ids(first));
+  assert.deepEqual(filesWith(".json"), ids(first));
+  assert.deepEqual(filesWith(".log"), ids(first));
+
+  // Over the cap (35 more, 75 in all): exactly the 50 newest survive. The 25 pruned are the oldest,
+  // and each lost its index entry, job file and log together.
+  const second = await runWriters(8, 7);
+  const all = [...first, ...second];
+  assert.ok(all.every((entry) => entry.updatedAt), "every writer saw its own job in the index it wrote");
+  const index = readIndex();
+  const survivors = ids(index);
+  assert.equal(survivors.length, 50);
+  for (const entry of second) {
+    assert.ok(survivors.includes(entry.id), `${entry.id} is newer than any first-round job and must survive`);
   }
-  const jobFiles = fs.readdirSync(path.join(resolveStateDir(workspace), "jobs")).filter((name) => name.endsWith(".json"));
-  assert.equal(jobFiles.length, 50);
+  const pruned = all.filter((entry) => !survivors.includes(entry.id));
+  assert.equal(pruned.length, 25);
+  assert.ok(pruned.every((entry) => first.includes(entry)), "only first-round jobs were pruned");
+  const oldestSurvivor = all.filter((entry) => survivors.includes(entry.id)).map((entry) => entry.updatedAt).sort()[0];
+  const newestPruned = pruned.map((entry) => entry.updatedAt).sort().at(-1);
+  assert.ok(newestPruned <= oldestSurvivor, `pruned ${newestPruned} is newer than survivor ${oldestSurvivor}`);
+  for (let writerIndex = 0; writerIndex < 5; writerIndex += 1) {
+    // Each writer's jobs are sequential, so its survivors are always its newest ones.
+    const own = all.filter((entry) => entry.id.startsWith(`w${writerIndex}-`)).map((entry) => survivors.includes(entry.id));
+    assert.deepEqual(own, [...own].sort((left, right) => Number(left) - Number(right)), `w${writerIndex}: a newer job was pruned before an older one`);
+  }
+  assert.deepEqual(filesWith(".json"), survivors, "exactly the survivors keep their job files");
+  assert.deepEqual(filesWith(".log"), survivors, "exactly the survivors keep their logs");
+  for (const job of index) {
+    assert.equal(job.status, "completed");
+    assert.equal(job.phase, "done");
+    assert.equal(fs.readFileSync(job.logFile, "utf8"), `${job.id} log\n`);
+    assert.deepEqual(JSON.parse(fs.readFileSync(resolveJobFile(workspace, job.id), "utf8")), { id: job.id });
+  }
 });
 
 test("a corrupt state index is quarantined and rebuilt from job files", () => {
