@@ -37,6 +37,51 @@ Give the fork its own data dir, so the upstream plugin's hooks never see or clea
 export CLAUDE_PLUGIN_DATA="$HOME/.cache/codex-companion-fork"
 ```
 
+## Move an install from `openai-codex` to `codex-plugin-cc`
+
+Releases up to 1.1.1 used upstream's marketplace name, so those installs are `codex@openai-codex` and keep their state in `~/.claude/plugins/data/codex-openai-codex`. From 1.1.2 the marketplace is `codex-plugin-cc` and the state lives in `~/.claude/plugins/data/codex-codex-plugin-cc`. Claude Code does not carry data across, and uninstalling `codex@openai-codex` deletes its directory, with every ticket record and ticket worktree in it. Move the state first. Run these steps in a terminal, one machine at a time. Steps 2–5 and 7 were checked against a throwaway Claude Code config directory (`CLAUDE_CONFIG_DIR`) holding a synthetic ticket worktree; the whole procedure has not yet been run on a real install.
+
+1. Let running jobs finish and check the open tickets (`cx tickets --all` in each workspace, or `/codex:status`). Wait until no broker is running: `pgrep -af 'app-server-broker.mjs serve'` prints nothing once the sessions that use them end, or 30 idle minutes after.
+2. Back up the old data directory:
+
+   ```bash
+   OLD="$HOME/.claude/plugins/data/codex-openai-codex"
+   NEW="$HOME/.claude/plugins/data/codex-codex-plugin-cc"
+   BACKUP="$HOME/codex-plugin-data-backup-$(date +%F)"   # any folder outside ~/.claude/plugins
+   cp -a "$OLD" "$BACKUP"
+   ```
+
+3. Disable the old plugin and install the new one:
+
+   ```bash
+   claude plugin disable codex@openai-codex
+   claude plugin marketplace add ApexAiOfficial/codex-plugin-cc#v1.1.2
+   claude plugin install codex@codex-plugin-cc
+   ```
+
+4. Copy the state into the new directory and rewrite the absolute paths that job and ticket records keep (for example a job's `logFile`). `$NEW` must not exist yet; if a session already ran with the new plugin, move its directory aside first.
+
+   ```bash
+   test ! -e "$NEW" && cp -a "$OLD" "$NEW"
+   grep -rlIZ --exclude-dir=worktrees -F "$OLD" "$NEW" | xargs -0 -r sed -i "s#$OLD#$NEW#g"
+   ```
+
+5. Reconnect each ticket worktree to its repository (Git still records the old path):
+
+   ```bash
+   for wt in "$NEW"/state/*/worktrees/*/; do git -C "$wt" worktree repair; done
+   ```
+
+6. Start Claude Code in a workspace that has tickets and check: `/codex:setup` is ready, `/codex:status` lists the tickets, `/codex:doctor` reports no missing or unrecorded worktrees, and `~/.claude/settings.json` `enabledPlugins` names `codex@codex-plugin-cc`.
+7. Remove the old install. `uninstall` deletes `$OLD`; the backup stays.
+
+   ```bash
+   claude plugin uninstall codex@openai-codex
+   claude plugin marketplace remove openai-codex
+   ```
+
+To go back before step 7, re-enable `codex@openai-codex`, disable `codex@codex-plugin-cc` and run `git -C "$wt" worktree repair` from each worktree under `$OLD`. After step 7, restore `$OLD` from the backup first.
+
 ## Delegate and follow work [real]
 
 ```bash
@@ -201,4 +246,4 @@ In the session, paste the prompt from `tests/drills/live-check-prompt.md`, wait 
 
 ## Not yet validated here
 
-These are expected to work but have not been exercised end to end: Windows and macOS behavior, and account switching mid-ticket.
+These are expected to work but have not been exercised end to end: Windows and macOS behavior, account switching mid-ticket, and moving a real install from `openai-codex` to `codex-plugin-cc`.

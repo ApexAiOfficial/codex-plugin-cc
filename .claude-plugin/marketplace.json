@@ -1,17 +1,17 @@
 {
-  "name": "openai-codex",
+  "name": "codex-plugin-cc",
   "owner": {
     "name": "ApexAiOfficial"
   },
   "metadata": {
     "description": "Maintained fork of the Codex plugin for Claude Code: code review, delegation and parallel Codex tickets.",
-    "version": "1.1.1"
+    "version": "1.1.2"
   },
   "plugins": [
     {
       "name": "codex",
       "description": "Use Codex from Claude Code to review code, delegate tasks, or run parallel Codex tickets (maintained fork).",
-      "version": "1.1.1",
+      "version": "1.1.2",
       "author": {
         "name": "ApexAiOfficial"
       },

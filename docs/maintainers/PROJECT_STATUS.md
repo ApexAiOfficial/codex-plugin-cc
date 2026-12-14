@@ -96,7 +96,7 @@ The ordered plan is in `docs/maintainers/CHECKPOINT_HANDOFF.md` ("Next-work orde
 - Shared-checkout attribution: files changed by Codex through shell commands (not `fileChange` items) show as "unattributed", indistinguishable from the lead's concurrent edits.
 - Claim cross-checking is substring heuristics over normalized command text.
 - The monitor depends on Claude Code's plugin-monitor feature, which works only in interactive sessions and stops when a session is moved to the background. `wait` and the Stop nudge are the fallbacks.
-- The fork's marketplace name is still `openai-codex`, the same as upstream, so installing both through marketplaces would collide. Use `--plugin-dir` for testing.
+- From 1.1.2 the fork's marketplace is `codex-plugin-cc` (`codex@codex-plugin-cc`). Its plugin is still named `codex`, like upstream's, so both define `/codex:*`: keep only one enabled, and use `--plugin-dir` for testing next to an upstream install. Moving an older `openai-codex` install: RUNBOOK, "Move an install from `openai-codex` to `codex-plugin-cc`".
 - Test suite runtime is about 2.5 min, and the timing-sensitive upstream tests remain.
 - An older Codex cannot resume threads a newer Codex wrote into the shared `~/.codex`. This was measured with 0.144.1 against the desktop app's 0.155-alpha, and resolved here by updating the CLI to 0.156.1. If the desktop app later moves ahead again, tickets fall back to a fresh thread with a handoff, and `doctor` warns.
 - A foreground `/codex:rescue` still runs inside a subagent Bash call and is bounded by its timeout.

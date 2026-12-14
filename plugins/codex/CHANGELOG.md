@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.2 (2026-12-14): marketplace renamed to `codex-plugin-cc`; SessionStart env file fix
+
+- **Breaking install change:** the marketplace is now `codex-plugin-cc`, so the plugin installs as `codex@codex-plugin-cc` (`/plugin marketplace add ApexAiOfficial/codex-plugin-cc#v1.1.2`, then `/plugin install codex@codex-plugin-cc`). The plugin name is still `codex` and the commands are unchanged. Claude Code keeps a plugin's data per marketplace, in `~/.claude/plugins/data/codex-codex-plugin-cc`, and uninstalling an older `codex@openai-codex` install deletes its tickets and ticket worktrees. To keep them, move them first: `docs/maintainers/RUNBOOK.md`, "Move an install from `openai-codex` to `codex-plugin-cc`". The README's "Moving from upstream" covers switching from upstream's plugin.
+- Fix: SessionStart writes each of its `CLAUDE_ENV_FILE` exports once. It used to append them on every start, so the file grew with every session start, resume and `/clear`. It now rewrites the file atomically, replaces a line whose value changed, writes nothing when the file is already current, follows a symlinked env file, and leaves every line it does not own byte for byte (upstream #528).
+- `NOTICE`: the installed plugin's notice says it is ApexAiOfficial's modified fork and points to this changelog for the changes (Apache-2.0 §4(b)).
+
 ## 1.1.1 (2026-12-13): broker lifecycle and `result` fixes
 
 - Fix: a broker the companion has just started that misses its readiness wait is stopped for certain. Its process group gets SIGTERM, then SIGKILL after a grace period, and the call waits for it to exit. If it cannot be stopped, it is recorded in `broker.json` so a later SessionEnd stops it; it is never left running untracked (upstream #753).

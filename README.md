@@ -5,7 +5,7 @@ Use Codex from inside Claude Code for code reviews, to delegate tasks, or to run
 This plugin is for Claude Code users who want an easy way to start using Codex from the workflow
 they already have.
 
-> **A maintained fork.** This is ApexAiOfficial's maintained fork of [openai/codex-plugin-cc](https://github.com/openai/codex-plugin-cc), the Codex plugin for Claude Code, released under the Apache License 2.0. It is not an OpenAI product, and OpenAI does not endorse or support it. As of December 2026, upstream's last change was on 2026-07-08, and it has a large open backlog of issues and pull requests. This fork keeps the plugin working and fixes defects from that backlog: [`docs/UPSTREAM_AUDIT.md`](./docs/UPSTREAM_AUDIT.md) records each upstream issue checked, how it was resolved, and the fix's commit and regression test. It also adds a way for Claude to run Codex as a parallel engineer: durable tickets, isolated worktrees with a safe merge-back, independent evidence checks and capacity telemetry (see [Fork: Codex as a parallel engineer](#fork-codex-as-a-parallel-engineer)). It keeps upstream's marketplace and plugin names (`openai-codex`, `codex`), so the commands are the same, but switching from upstream is a reinstall that deletes the plugin's data (see [Install](#install)). Report problems in this repository's [Issues](https://github.com/ApexAiOfficial/codex-plugin-cc/issues).
+> **A maintained fork.** This is ApexAiOfficial's maintained fork of [openai/codex-plugin-cc](https://github.com/openai/codex-plugin-cc), the Codex plugin for Claude Code, released under the Apache License 2.0. It is not an OpenAI product, and OpenAI does not endorse or support it. As of December 2026, upstream's last change was on 2026-07-08, and it has a large open backlog of issues and pull requests. This fork keeps the plugin working and fixes defects from that backlog: [`docs/UPSTREAM_AUDIT.md`](./docs/UPSTREAM_AUDIT.md) records each upstream issue checked, how it was resolved, and the fix's commit and regression test. It also adds a way for Claude to run Codex as a parallel engineer: durable tickets, isolated worktrees with a safe merge-back, independent evidence checks and capacity telemetry (see [Fork: Codex as a parallel engineer](#fork-codex-as-a-parallel-engineer)). Its marketplace is `codex-plugin-cc` and its plugin is `codex`, the same plugin name as upstream, so it has the same `/codex:*` commands: enable either upstream or the fork, not both (see [Moving from upstream](#moving-from-upstream)). Report problems in this repository's [Issues](https://github.com/ApexAiOfficial/codex-plugin-cc/issues).
 
 ## What You Get
 
@@ -55,17 +55,17 @@ To try the fork without replacing an installed upstream plugin, run `claude --pl
 Add the marketplace in Claude Code, pinned to a release:
 
 ```bash
-/plugin marketplace add ApexAiOfficial/codex-plugin-cc#v1.1.1
+/plugin marketplace add ApexAiOfficial/codex-plugin-cc#v1.1.2
 ```
 
-Without `#v1.1.1` the marketplace follows the repository's default branch, which carries unreleased changes.
+Without `#v1.1.2` the marketplace follows the repository's default branch, which carries unreleased changes.
 
-**Switching from upstream deletes the plugin's data.** The fork keeps upstream's marketplace name (`openai-codex`), so the upstream marketplace has to be removed first. `/plugin marketplace remove openai-codex` uninstalls the `codex` plugin and deletes its data directory: Codex job history and stored results, the review-gate setting and the shared broker's record (and, once the fork is installed, its ticket records and ticket worktrees). Let running jobs finish and save any result you still need before you remove it. The new install is for your user unless you choose another scope, even if upstream was installed for a project.
+If upstream's plugin (`codex@openai-codex`) is installed, read [Moving from upstream](#moving-from-upstream) first.
 
 Install the plugin:
 
 ```bash
-/plugin install codex@openai-codex
+/plugin install codex@codex-plugin-cc
 ```
 
 Reload plugins:
@@ -106,6 +106,21 @@ One simple first run is:
 /codex:status
 /codex:result
 ```
+
+### Moving from upstream
+
+Upstream's plugin and the fork are both named `codex` and define the same `/codex:*` commands, so keep only one of them enabled. Each keeps its data in its own directory: upstream's in `~/.claude/plugins/data/codex-openai-codex`, the fork's in `~/.claude/plugins/data/codex-codex-plugin-cc`. Nothing is copied between them.
+
+**Uninstalling upstream deletes its data.** `/plugin uninstall codex@openai-codex`, or removing the `openai-codex` marketplace, deletes upstream's data directory: Codex job history and stored results, the review-gate setting and the shared broker's record. Let running jobs finish and save any result you still need first, or uninstall from a terminal with `claude plugin uninstall codex@openai-codex --keep-data`.
+
+1. Let running Codex jobs finish (`/codex:status`).
+2. Disable upstream: `/plugin disable codex@openai-codex`.
+3. Add the fork's marketplace and install `codex@codex-plugin-cc` as described in [Install](#install), then `/reload-plugins` and `/codex:setup`.
+4. When you no longer need upstream's job history, uninstall it (`/plugin uninstall codex@openai-codex`) and remove its marketplace (`/plugin marketplace remove openai-codex`).
+
+The new install is for your user unless you choose another scope, even if upstream was installed for a project.
+
+**Earlier fork installs.** Releases up to 1.1.1 used upstream's marketplace name, so a fork install from before 1.1.2 is `codex@openai-codex` and its tickets live in upstream's data directory. To keep its tickets and ticket worktrees, follow [Move an install from `openai-codex` to `codex-plugin-cc`](./docs/maintainers/RUNBOOK.md#move-an-install-from-openai-codex-to-codex-plugin-cc) before you uninstall it.
 
 ## Usage
 

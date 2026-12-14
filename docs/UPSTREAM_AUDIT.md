@@ -38,6 +38,12 @@ This audit checks open issues and PRs on [openai/codex-plugin-cc](https://github
 | #638 (GPT-5.6 models, efforts, prompting) | **Solved differently.** Nothing is hardcoded. On Codex 0.156.1, `model/list` reports the models (currently gpt-6-astra/sol/luna, gpt-5.6-*, gpt-5.5) and each model's efforts, up to `ultra`. `preflight` shows them, and ticket `--model`/`--effort` are validated against them before a turn runs. The stock `task` path is unchanged. |
 | #586 (sharded parallel review) | **Not adopted.** Its workarounds (staggered launches, supervision) exist because of the substrate defects fixed above; tickets cover parallel review generically. |
 
+## Fixed in 1.1.2
+
+| Upstream | Defect | Disposition | Evidence and fork change | Commit |
+| --- | --- | --- | --- | --- |
+| #528 (duplicates #661, #664, #778, #783, #788, #810, #819, #824, #827, #830, #859, #862) | SessionStart appended its `export` lines to `CLAUDE_ENV_FILE` on every start, so the file grew without bound (one file seen here held 133 copies of one line) | **Fixed** | Each export the hook owns is written once: the file is rewritten atomically with the hook's lines replaced, it is not rewritten when already current, a symlinked env file stays a symlink, and lines the hook does not own (other plugins' exports, comments, blank lines) are kept byte for byte. `CLAUDE_PLUGIN_DATA` counts as the hook's own only when it carries the hook's value. Tests: two starts leave one line per name, a changed session id replaces the old line, foreign lines survive byte for byte, and a symlinked file stays a symlink. | `9eb4833` |
+
 ## Fixed in 1.1.1 (re-verification of 1.1.0 against the upstream threads)
 
 A second check of the fork's 1.1.0 code against five upstream threads found gaps in fixes listed above. Each code fix has a regression test that failed before it; #458 needed only a stronger test.

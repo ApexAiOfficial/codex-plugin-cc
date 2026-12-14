@@ -2,12 +2,13 @@
 
 Operational recovery notes. This file is overwritten at each safe checkpoint; git history keeps the earlier versions. `docs/maintainers/PROJECT_STATUS.md` describes the system, `docs/UPSTREAM_AUDIT.md` holds defect evidence, `docs/maintainers/IDEA_BANK_REVIEW.md` classifies the idea bank, and `docs/maintainers/RUNBOOK.md` holds validated procedures.
 
-## Current checkpoint — 2026-12-13 (release 1.1.1)
+## Current checkpoint — 2026-12-14 (release 1.1.2)
 
-- **Branch** `orchestration`; the release is tag `v1.1.1`. 1.1.1 fixes the gaps a re-check of 1.1.0 against five upstream threads found (#753, #543, #706, #540, #458); `docs/UPSTREAM_AUDIT.md` ("Fixed in 1.1.1") lists each fix, its test and its commit. `main` is untouched and equals upstream `db52e28`.
+- **Branch** `orchestration`; the release is tag `v1.1.2`. 1.1.2 renames the marketplace to `codex-plugin-cc` (a breaking install change), writes each SessionStart `CLAUDE_ENV_FILE` export once (upstream #528, `docs/UPSTREAM_AUDIT.md` "Fixed in 1.1.2") and makes the installed `NOTICE` name the fork.
+- **1.1.1** (tag `v1.1.1`) fixes the gaps a re-check of 1.1.0 against five upstream threads found (#753, #543, #706, #540, #458); `docs/UPSTREAM_AUDIT.md` ("Fixed in 1.1.1") lists each fix, its test and its commit. `main` is untouched and equals upstream `db52e28`.
 - **Validation:** `npm test` 253 tests and tsc clean on the release branch, plus Pull Request CI on GitHub-hosted runners. On the 8 GB development laptop three ticket-worker tests (`steer`, `cancel`, workers surviving SessionEnd) can time out while the machine is swapping; they pass when run alone. `tests/drills/broker-drill.mjs` passes against Codex CLI 0.157.1.
 - **Not validated:** Windows (the direct `taskkill.exe` path has unit tests only), cleanup of the app-server's own child processes (MCP servers), and real MCP unloading (the broker tests use a fake app-server).
-- **Install:** pin a release with `/plugin marketplace add ApexAiOfficial/codex-plugin-cc#v1.1.1`. Removing the `openai-codex` marketplace uninstalls the plugin and deletes its data (README, Install).
+- **Install:** pin a release with `/plugin marketplace add ApexAiOfficial/codex-plugin-cc#v1.1.2`, then `/plugin install codex@codex-plugin-cc`. Releases up to 1.1.1 used upstream's marketplace name (`openai-codex`); uninstalling that install deletes its data, so move its state first (RUNBOOK, "Move an install from `openai-codex` to `codex-plugin-cc`").
 
 ## Feature: Codex capacity telemetry
 
