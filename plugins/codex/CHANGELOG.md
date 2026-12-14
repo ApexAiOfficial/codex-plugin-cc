@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.1.1 (2026-12-13): broker lifecycle and `result` fixes
+
+- Fix: a broker the companion has just started that misses its readiness wait is stopped for certain. Its process group gets SIGTERM, then SIGKILL after a grace period, and the call waits for it to exit. If it cannot be stopped, it is recorded in `broker.json` so a later SessionEnd stops it; it is never left running untracked (upstream #753).
+- Fix (Windows): a process tree is stopped with `%SystemRoot%\System32\taskkill.exe /T /F /PID`, run directly instead of through `SHELL` (Git Bash mangled `/PID`, upstream #525), and a failed `taskkill` is reported instead of ignored.
+- Fix: closing an app-server is bounded (stdin EOF, SIGTERM after 50 ms, SIGKILL after 2 s, give up after 4 s), so a broker whose app-server ignores SIGTERM still exits. A broker removes its own `broker.json` when it exits, whatever the reason (upstream #543).
+- Fix: SessionEnd retries an unreachable broker once, waits for a broker it stops to exit (escalating to SIGKILL), and keeps the record, with a message, when it cannot stop it. An unanswered shutdown request counts as declined after 1.5 s.
+- Fix: a `thread/resume` answered after its client disconnected is released. The broker unsubscribes the thread unless another client owns it, and the departed client's request stays the active one until its answer arrives, so no other client receives or claims its thread's events meanwhile (upstream #706).
+- Fix: `/codex:result <job-id>` for a job that is still running says so, with its status, instead of "No job found". Jobs whose worker died are reconciled first and report `worker-lost` (upstream #540).
+- Tests: the concurrent-writers test pins which jobs survive (all of them below the cap; above it, the newest 50, every pruned job older than every survivor) and that exactly the survivors keep their job and log files (upstream #458). A broker-backed test ends one session while another session's turn streams through the shared broker.
+- Docs: install pinned to a release (`ApexAiOfficial/codex-plugin-cc#v1.1.1`); switching from upstream uninstalls the plugin and deletes its data, and the README no longer says settings carry over. `docs/UPSTREAM_AUDIT.md` cites the released commits.
+
 ## 1.1.0 (2026-12-13): first release of the maintained fork ApexAiOfficial/codex-plugin-cc
 
 - The fork is maintained by ApexAiOfficial: the marketplace owner and plugin author name it, and the README and `NOTICE` say plainly that it is a fork of openai/codex-plugin-cc and not an OpenAI product. OpenAI's copyright notice and the Apache-2.0 license are unchanged.

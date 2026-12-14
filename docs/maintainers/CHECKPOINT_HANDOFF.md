@@ -2,14 +2,12 @@
 
 Operational recovery notes. This file is overwritten at each safe checkpoint; git history keeps the earlier versions. `docs/maintainers/PROJECT_STATUS.md` describes the system, `docs/UPSTREAM_AUDIT.md` holds defect evidence, `docs/maintainers/IDEA_BANK_REVIEW.md` classifies the idea bank, and `docs/maintainers/RUNBOOK.md` holds validated procedures.
 
-## Current checkpoint — 2026-09-26 (Codex capacity telemetry accepted)
+## Current checkpoint — 2026-12-13 (release 1.1.1)
 
-- **Branch** `orchestration`, pushed. The checkpoint SHA is the commit containing this file (`git log -1`; verify with `git rev-parse HEAD origin/orchestration`). The code beneath it is `3e6617c`. `main` is untouched and equals upstream `db52e28`. No other branches.
-- **Working tree:** clean after this commit.
-- **Validation at `3e6617c`:** `npm test` 240/240, tsc clean. No leftover temp or state dirs, and no stray broker, worker, watch, or app-server processes.
-- **`doctor`:** no failures. The WARNs are the expected Codex version skew (companion 0.157.1 vs the desktop's 0.158.0-alpha.2), plus `CODEX_COMPANION` when it is not exported in the shell.
-- **Codex CLI:** the standalone `codex` is **0.157.1**, updated from 0.156.1 this session after a side-by-side check. The telemetry protocol types are identical in 0.156.1, 0.157.1, and 0.158-alpha; tsc passes against the 0.157.1 types; preflight is unchanged; and resume works on all three versions. Roll back with `ln -sfn ~/.codex/packages/standalone/releases/0.156.1-x86_64-unknown-linux-musl ~/.codex/packages/standalone/current` (0.144.1 is also kept).
-- **Codex tickets:** none open (`capacity-unit-tests` and `capacity-review` are closed as accepted). No ticket worktrees and no `refs/codex-companion/*` refs. No journals and no `.recover` gates.
+- **Branch** `orchestration`; the release is tag `v1.1.1`. 1.1.1 fixes the gaps a re-check of 1.1.0 against five upstream threads found (#753, #543, #706, #540, #458); `docs/UPSTREAM_AUDIT.md` ("Fixed in 1.1.1") lists each fix, its test and its commit. `main` is untouched and equals upstream `db52e28`.
+- **Validation:** `npm test` 253 tests and tsc clean on the release branch, plus Pull Request CI on GitHub-hosted runners. On the 8 GB development laptop three ticket-worker tests (`steer`, `cancel`, workers surviving SessionEnd) can time out while the machine is swapping; they pass when run alone. `tests/drills/broker-drill.mjs` passes against Codex CLI 0.157.1.
+- **Not validated:** Windows (the direct `taskkill.exe` path has unit tests only), cleanup of the app-server's own child processes (MCP servers), and real MCP unloading (the broker tests use a fake app-server).
+- **Install:** pin a release with `/plugin marketplace add ApexAiOfficial/codex-plugin-cc#v1.1.1`. Removing the `openai-codex` marketplace uninstalls the plugin and deletes its data (README, Install).
 
 ## Feature: Codex capacity telemetry
 

@@ -110,6 +110,8 @@ The shared broker only serves foreground stock commands (`review`, `task`, the s
 - The broker dies (SIGKILL): its app-server exits too (stdin EOF), leaving no orphan. The stale metadata stays on disk until the next caller replaces it.
 - A session ends while the broker is serving a request: the broker declines the shutdown (busy), the request finishes, and a later idle SessionEnd stops it and clears its metadata.
 - An idle broker exits after `CODEX_COMPANION_BROKER_IDLE_MS` (default 30 min); the next caller transparently starts a new one.
+- A broker that exits by itself (idle, app-server death, shutdown request, signal) removes its own `broker.json` [test]. Only a SIGKILLed broker leaves it behind.
+- A broker that was just started and misses its readiness wait is stopped (process group SIGTERM, then SIGKILL) [test]. One that cannot be stopped stays recorded in `broker.json`; SessionEnd stops it later, or prints `The shared broker (pid N) could not be stopped` and keeps the record. Stop that pid by hand, then delete the record.
 
 A busy broker is never killed because it answered slowly ([test]); that call uses a private app-server instead. To re-run the drill (about 30 s, no model turns, disposable repo and state):
 

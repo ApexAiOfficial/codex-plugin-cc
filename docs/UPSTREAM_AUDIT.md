@@ -38,6 +38,18 @@ This audit checks open issues and PRs on [openai/codex-plugin-cc](https://github
 | #638 (GPT-5.6 models, efforts, prompting) | **Solved differently.** Nothing is hardcoded. On Codex 0.156.1, `model/list` reports the models (currently gpt-6-astra/sol/luna, gpt-5.6-*, gpt-5.5) and each model's efforts, up to `ultra`. `preflight` shows them, and ticket `--model`/`--effort` are validated against them before a turn runs. The stock `task` path is unchanged. |
 | #586 (sharded parallel review) | **Not adopted.** Its workarounds (staggered launches, supervision) exist because of the substrate defects fixed above; tickets cover parallel review generically. |
 
+## Fixed in 1.1.1 (re-verification of 1.1.0 against the upstream threads)
+
+A second check of the fork's 1.1.0 code against five upstream threads found gaps in fixes listed above. Each code fix has a regression test that failed before it; #458 needed only a stronger test.
+
+| Upstream | Defect | Disposition | Evidence and fork change | Commit |
+| --- | --- | --- | --- | --- |
+| #753 (+ #525) | A just-spawned broker that missed readiness could be stranded: the kill was not awaited or escalated, a failed kill was ignored and its pid/log files deleted anyway; on Windows `taskkill` ran through `SHELL` (Git Bash mangles `/PID`) | **Fixed** | The process group gets SIGTERM, then SIGKILL after a grace period, and the call waits for exit; a broker that cannot be stopped is recorded in `broker.json` for SessionEnd. Windows runs `%SystemRoot%\System32\taskkill.exe /T /F /PID` with `shell: false` and reports failure. Tests force a fresh-start readiness timeout (hung `initialize`), a broker that ignores SIGTERM (group killed, child included) and an unstoppable broker (recorded, then stopped by SessionEnd). Windows itself is untested here. | `228a9ec` |
+| #543 | App-server close waited with no deadline; `broker.json` outlived its broker | **Fixed** | Close is bounded (EOF, SIGTERM 50 ms, SIGKILL 2 s, deadline 4 s); the broker removes its own record on every exit path and SessionEnd waits for and escalates a broker it stops. Tests: an app-server that ignores SIGTERM (client close and broker shutdown), idle exit removes `broker.json`, app-server death removes it. Descendants of the app-server (MCP servers), a deleted cwd and real MCP unload are not tested. | `228a9ec` |
+| #706 | A `thread/resume` answered after its client disconnected was never released (`claimThread` ignores a destroyed socket) | **Fixed** | The late answer's threads are unsubscribed unless another client owns them, and the departed client's request stays active until it settles. Test: a fake app-server mode that answers `thread/resume` after 600 ms; a thread another client owns stays subscribed until it leaves. The fake starts no MCP processes. | `d934b44` |
+| #540 | `result <job-id>` for a running job said "No job found" | **Fixed** | Reconciles dead workers first, then looks up finished jobs, then active ones ("still running"). Tests: running, worker-lost, finished and unknown ids; a broker-backed test ends one session while another session's turn streams. | `00c8ca6` |
+| #458 / #460 | The concurrent-writers test did not check which jobs survive or their logs | **Test strengthened** | Five writers: 40 jobs below the cap all survive with index entry, job file and log; 75 jobs above it leave exactly 50, the pruned 25 all older than every survivor, and exactly the survivors keep their files. The old test passed two mutants (pruned logs kept, newest pruned); this one fails both. | `5493197` |
+
 ## Defects found by dogfooding (not reported upstream)
 
 | Defect | Fork change | Commit |
