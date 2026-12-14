@@ -11,3 +11,10 @@ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
+
+This plugin is ApexAiOfficial's maintained fork of OpenAI's codex-plugin-cc
+(https://github.com/openai/codex-plugin-cc), published at
+https://github.com/ApexAiOfficial/codex-plugin-cc. ApexAiOfficial has modified
+the upstream files; the changes are listed in CHANGELOG.md in this directory.
+Modifications copyright 2026 ApexAiOfficial, under the same license. This fork
+is not an OpenAI product and is not endorsed by OpenAI.

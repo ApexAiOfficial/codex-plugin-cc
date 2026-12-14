@@ -16,3 +16,5 @@ This product includes software developed by OpenAI (openai/codex-plugin-cc,
 Apache License 2.0). Modifications copyright 2026 ApexAiOfficial. The
 marketplace and plugin manifests name ApexAiOfficial as the maintainer of this
 fork; it is not an OpenAI product and is not endorsed by OpenAI.
+ApexAiOfficial has modified the upstream files; the changes are listed in
+plugins/codex/CHANGELOG.md.
