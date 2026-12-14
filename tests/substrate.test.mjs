@@ -351,6 +351,36 @@ function appServerPids(since) {
   return fake.entries().slice(since).filter((entry) => entry.event === "start").map((entry) => entry.pid);
 }
 
+// Regression (#706): a thread/resume answered after its client disconnected was claimed for a
+// closed socket (a no-op), so nothing ever unsubscribed it.
+test("a thread resumed for a client that left before the answer is still released", (t) =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "slow-resume" }, async () => {
+    const dir = repo();
+    const before = fake.entries().length;
+    const { session, client: owner } = await brokerClient(dir, t);
+    const { thread: shared } = await owner.request("thread/start", {});
+    const released = () =>
+      fake.entries().slice(before).filter((entry) => entry.method === "thread/unsubscribe").map((entry) => entry.params.threadId);
+    const leaver = async (threadId) => {
+      const client = await CodexAppServerClient.connect(dir, { brokerEndpoint: session.endpoint });
+      const pending = client.request("thread/resume", { threadId }).catch(() => null);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      await client.close();
+      await pending;
+    };
+    await leaver("thr_left_behind");
+    await waitFor(() => released().includes("thr_left_behind"), { timeoutMs: 5000 });
+    // A thread another client still owns stays subscribed until that client leaves.
+    await leaver(shared.id);
+    const resumedShared = () =>
+      fake.entries().slice(before).some((entry) => entry.method === "thread/resume" && entry.params.threadId === shared.id);
+    await waitFor(resumedShared, { timeoutMs: 3000 });
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    assert.equal(released().includes(shared.id), false, "still owned by the first client");
+    await owner.close();
+    await waitFor(() => released().includes(shared.id));
+  }));
+
 // Regression (#543): the broker left broker.json behind when it exited by itself, so callers
 // probed (and SessionEnd tried to stop) a broker that no longer existed.
 test("a broker that exits on its own removes its broker.json", () =>

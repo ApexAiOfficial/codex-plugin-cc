@@ -105,6 +105,8 @@ async function main() {
   // Threads started with no owner left (a subagent whose parent's clients all disconnected). Their
   // notifications go to no one: a client streaming its own turn would count them as its subagents.
   const orphanThreads = new Set();
+  // Sockets with a request awaiting the app-server's answer.
+  const requestsInFlight = new Set();
 
   function claimThread(socket, threadId) {
     if (!threadId || socket.destroyed) {
@@ -175,7 +177,9 @@ async function main() {
   }
 
   function clearSocketOwnership(socket) {
-    if (activeRequestSocket === socket) {
+    // A request still in flight for a departed client stays active until it settles: until then
+    // its notifications go nowhere and other clients wait (busy), as they did while it was connected.
+    if (activeRequestSocket === socket && !requestsInFlight.has(socket)) {
       activeRequestSocket = null;
     }
     if (activeStreamSocket === socket) {
@@ -360,20 +364,31 @@ async function main() {
           continue;
         }
         activeRequestSocket = socket;
+        requestsInFlight.add(socket);
 
         try {
           const result = await appClient.request(message.method, message.params ?? {});
+          requestsInFlight.delete(socket);
           if (claims) {
-            for (const threadId of threadIdsFromResult(message.method, message.params ?? {}, result)) {
-              claimThread(socket, threadId);
-            }
+            const threadIds = threadIdsFromResult(message.method, message.params ?? {}, result);
             if (socket.destroyed) {
-              // The requester left while waiting; do not strand what it just subscribed.
-              releaseSocketThreads(socket);
+              // The requester left before the answer (a slow thread/resume, #706). Its close handler
+              // already ran, and a closed socket can own nothing, so release what the request just
+              // subscribed unless another client owns it; until then nobody receives its events.
+              for (const threadId of threadIds) {
+                if (!threadOwners.get(threadId)?.size) {
+                  orphanThreads.add(threadId);
+                  unsubscribeWhenUnowned(threadId);
+                }
+              }
+            } else {
+              for (const threadId of threadIds) {
+                claimThread(socket, threadId);
+              }
             }
           }
           send(socket, { id: message.id, result });
-          if (isStreaming) {
+          if (isStreaming && !socket.destroyed) {
             activeStreamSocket = socket;
             activeStreamThreadIds = buildStreamThreadIds(message.method, message.params ?? {}, result);
           }
@@ -381,6 +396,7 @@ async function main() {
             activeRequestSocket = null;
           }
         } catch (error) {
+          requestsInFlight.delete(socket);
           send(socket, {
             id: message.id,
             error: buildJsonRpcError(error.rpcCode ?? -32000, error.message)

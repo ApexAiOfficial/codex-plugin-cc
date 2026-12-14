@@ -70,7 +70,11 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       }
       const id = p.threadId;
       threads.set(id, threads.get(id) || { status: "idle", turns: [] });
-      return send({ id: message.id, result: { thread: thread(id), model: "fake", sandbox: { type: "workspaceWrite", networkAccess: false, writableRoots: [] } } });
+      const reply = () => send({ id: message.id, result: { thread: thread(id), model: "fake", sandbox: { type: "workspaceWrite", networkAccess: false, writableRoots: [] } } });
+      // "slow-resume": the answer arrives late (loading MCP servers can take seconds), after a
+      // client that gave up waiting may already have disconnected from the broker.
+      if (MODE === "slow-resume") return void setTimeout(reply, 600);
+      return reply();
     }
     case "thread/name/set":
       return send({ id: message.id, result: {} });
