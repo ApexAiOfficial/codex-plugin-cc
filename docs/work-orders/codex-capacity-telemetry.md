@@ -1,6 +1,6 @@
 # Work order: Codex capacity telemetry (implemented)
 
-Status: **implemented and accepted on 2026-09-26**: feature `4cc5432`; review resolutions `885f805`, `8a11734`, `a8e8ebc`, `a15d8c3`, `f845f52`, `a95a323`; see `docs/maintainers/CHECKPOINT_HANDOFF.md`. This file remains the specification. It condenses the human's original work order; every requirement is kept. The recon notes at the end are historical: the semantics were then verified in the Codex source, and the result is in the header of `plugins/codex/scripts/lib/capacity.mjs`.
+Status: **implemented and accepted on 2026-09-26**: feature `2852c99`; review resolutions `ffae8e6`, `a28891c`, `4c51f0e`, `0019e33`, `b5073db`, `3e6617c`; see `docs/maintainers/CHECKPOINT_HANDOFF.md`. This file remains the specification. It condenses the human's original work order; every requirement is kept. The recon notes at the end are historical: the semantics were then verified in the Codex source, and the result is in the header of `plugins/codex/scripts/lib/capacity.mjs`.
 
 ## Goal
 
@@ -145,7 +145,7 @@ The work is accepted when all of these hold:
 ## Recon notes from 2026-09-25 (read-only, before deferral)
 
 **Verified:**
-- `app-server-broker.mjs` `routeNotification` delivers a notification only to the active request/stream socket and returns when there is none (`if (!target) return;`). Since `18b4a25`, it also drops notifications for orphan threads. So an `account/rateLimits/updated` that arrives with no active socket is currently **dropped** by the broker. This is known from the broker work in `e103287`/`18b4a25`; its timing relative to `turn/completed` has not been measured.
+- `app-server-broker.mjs` `routeNotification` delivers a notification only to the active request/stream socket and returns when there is none (`if (!target) return;`). Since `3095eca`, it also drops notifications for orphan threads. So an `account/rateLimits/updated` that arrives with no active socket is currently **dropped** by the broker. This is known from the broker work in `b50c859`/`3095eca`; its timing relative to `turn/completed` has not been measured.
 - Codex versions on this machine: the companion uses 0.156.1, the desktop app's `CODEX_CLI_PATH` moved to 0.158.0-alpha.2, and the latest stable npm release is 0.157.1. `doctor` now WARNs for version skew, as designed. A resume probe on the current ticket threads succeeded with all three versions, so no breakage is observed yet. No CLI change was made. Decide at the start of the next session: update to the newest stable once it is ≥ the desktop build, or set `CODEX_COMPANION_CODEX_BIN`. Also generate the protocol types from whichever binary is chosen.
 
 **Not yet verified** (treat as hypotheses; verify before relying on them):

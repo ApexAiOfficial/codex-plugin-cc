@@ -4,9 +4,9 @@ Operational recovery notes. This file is overwritten at each safe checkpoint; gi
 
 ## Current checkpoint — 2026-09-26 (Codex capacity telemetry accepted)
 
-- **Branch** `orchestration`, pushed. The checkpoint SHA is the commit containing this file (`git log -1`; verify with `git rev-parse HEAD origin/orchestration`). The code beneath it is `a95a323`. `main` is untouched and equals upstream `db52e28`. No other branches.
+- **Branch** `orchestration`, pushed. The checkpoint SHA is the commit containing this file (`git log -1`; verify with `git rev-parse HEAD origin/orchestration`). The code beneath it is `3e6617c`. `main` is untouched and equals upstream `db52e28`. No other branches.
 - **Working tree:** clean after this commit.
-- **Validation at `a95a323`:** `npm test` 240/240, tsc clean. No leftover temp or state dirs, and no stray broker, worker, watch, or app-server processes.
+- **Validation at `3e6617c`:** `npm test` 240/240, tsc clean. No leftover temp or state dirs, and no stray broker, worker, watch, or app-server processes.
 - **`doctor`:** no failures. The WARNs are the expected Codex version skew (companion 0.157.1 vs the desktop's 0.158.0-alpha.2), plus `CODEX_COMPANION` when it is not exported in the shell.
 - **Codex CLI:** the standalone `codex` is **0.157.1**, updated from 0.156.1 this session after a side-by-side check. The telemetry protocol types are identical in 0.156.1, 0.157.1, and 0.158-alpha; tsc passes against the 0.157.1 types; preflight is unchanged; and resume works on all three versions. Roll back with `ln -sfn ~/.codex/packages/standalone/releases/0.156.1-x86_64-unknown-linux-musl ~/.codex/packages/standalone/current` (0.144.1 is also kept).
 - **Codex tickets:** none open (`capacity-unit-tests` and `capacity-review` are closed as accepted). No ticket worktrees and no `refs/codex-companion/*` refs. No journals and no `.recover` gates.
@@ -69,7 +69,7 @@ The work order is `docs/work-orders/codex-capacity-telemetry.md`. The code is in
 - Turn 1 found 7 issues, and the worktree-status bug was found in parallel by dogfooding.
 - Turns 2–6 found 4, 3, 1, 1, and 1 residuals.
 - Turn 7 confirmed the ordering model with no new defect.
-- Fix commits: `885f805`, `8a11734`, `a8e8ebc`, `a15d8c3`, `f845f52`, `a95a323`.
+- Fix commits: `ffae8e6`, `a28891c`, `4c51f0e`, `0019e33`, `b5073db`, `3e6617c`.
 
 ## Known limitations
 
@@ -81,8 +81,8 @@ The work order is `docs/work-orders/codex-capacity-telemetry.md`. The code is in
 - Cross-process ordering is only as good as the machine clock anchoring `performance.timeOrigin`.
 
 **Weaker proofs:**
-- The failed-confirmation retry (`2eac4ec`) is proven structurally.
-- The orphan-marker cleanup and the capacity `drain` test's failure on `4cc5432` are structural too, because the function did not exist yet.
+- The failed-confirmation retry (`589d7bc`) is proven structurally.
+- The orphan-marker cleanup and the capacity `drain` test's failure on `2852c99` are structural too, because the function did not exist yet.
 
 **Environment:**
 - The desktop app's Codex alpha is ahead of stable, so the skew WARN persists until stable catches up. Resume was measured fine.
