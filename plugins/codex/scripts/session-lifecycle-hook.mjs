@@ -5,6 +5,7 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
+import { writeFileAtomic } from "./lib/locking.mjs";
 import { stopRecordedProcessTree } from "./lib/process.mjs";
 import { BROKER_ENDPOINT_ENV } from "./lib/app-server.mjs";
 import {
@@ -36,19 +37,55 @@ function shellEscape(value) {
   return `'${String(value).replace(/'/g, `'\"'\"'`)}'`;
 }
 
-function appendEnvVar(name, value) {
-  if (!process.env.CLAUDE_ENV_FILE || value == null || value === "") {
+// Names only this plugin exports: any line exporting one of them is ours.
+const OWN_ENV_NAMES = [SESSION_ID_ENV, TRANSCRIPT_PATH_ENV, COMPANION_ENV];
+
+/**
+ * Write our exports to CLAUDE_ENV_FILE once each (upstream #528). SessionStart runs again on every
+ * resume, /clear and compaction, and appending each time grew the file without bound. Our earlier
+ * lines are dropped and the current ones go at the end (so they still win, as an append did);
+ * every other line, other hooks' included, is kept byte for byte and in order. CLAUDE_PLUGIN_DATA
+ * is a shared name, so only a line with our own value counts as ours. An unchanged file is not
+ * rewritten; a change is written atomically (temp file, rename), through a symlink if it is one.
+ * @param {Array<[string, unknown]>} entries
+ */
+function writeEnvExports(entries) {
+  const envFile = process.env.CLAUDE_ENV_FILE;
+  if (!envFile) {
     return;
   }
-  fs.appendFileSync(process.env.CLAUDE_ENV_FILE, `export ${name}=${shellEscape(value)}\n`, "utf8");
+  const desired = entries
+    .filter(([, value]) => value != null && value !== "")
+    .map(([name, value]) => `export ${name}=${shellEscape(value)}`);
+  let current = "";
+  let target = envFile;
+  try {
+    target = fs.realpathSync(envFile);
+    current = fs.readFileSync(target, "utf8");
+  } catch (error) {
+    if (/** @type {NodeJS.ErrnoException} */ (error).code !== "ENOENT") {
+      throw error;
+    }
+  }
+  const lines = current === "" ? [] : current.split("\n");
+  if (lines.at(-1) === "") {
+    lines.pop();
+  }
+  const isOurs = (line) => desired.includes(line) || OWN_ENV_NAMES.some((name) => line.startsWith(`export ${name}=`));
+  const next = [...lines.filter((line) => !isOurs(line)), ...desired].map((line) => `${line}\n`).join("");
+  if (next !== current) {
+    writeFileAtomic(target, next);
+  }
 }
 
 function handleSessionStart(input) {
-  appendEnvVar(SESSION_ID_ENV, input.session_id);
-  appendEnvVar(TRANSCRIPT_PATH_ENV, input.transcript_path);
-  appendEnvVar(PLUGIN_DATA_ENV, process.env[PLUGIN_DATA_ENV]);
-  // The Bash tool does not see CLAUDE_PLUGIN_ROOT, so give Claude a stable handle on the runtime.
-  appendEnvVar(COMPANION_ENV, COMPANION_SCRIPT);
+  writeEnvExports([
+    [SESSION_ID_ENV, input.session_id],
+    [TRANSCRIPT_PATH_ENV, input.transcript_path],
+    [PLUGIN_DATA_ENV, process.env[PLUGIN_DATA_ENV]],
+    // The Bash tool does not see CLAUDE_PLUGIN_ROOT, so give Claude a stable handle on the runtime.
+    [COMPANION_ENV, COMPANION_SCRIPT]
+  ]);
   if (process.env.CLAUDE_ENV_FILE) {
     // Hints rendered below may then use "$CODEX_COMPANION", which the export above guarantees.
     process.env[COMPANION_ENV] = COMPANION_SCRIPT;

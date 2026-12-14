@@ -701,6 +701,83 @@ test("session start hook exports the Claude session id, transcript path, plugin 
   assert.equal(result.stdout, "");
 });
 
+// Regression (upstream #528 and its duplicates): every SessionStart (each resume, /clear and
+// compaction) appended the exports again, so CLAUDE_ENV_FILE grew without bound and Bash on
+// Windows eventually failed on its 8191-character command-line limit.
+test("session start writes each export once, replaces a changed value, and leaves other lines byte for byte", () => {
+  const repo = makeTempDir();
+  const envFile = path.join(makeTempDir(), "claude-env.sh");
+  const pluginDataDir = makeTempDir();
+  const transcriptPath = path.join(repo, "session.jsonl");
+  // Lines other hooks wrote: none of them is ours, even where a name looks alike.
+  const foreign = [
+    "export OTHER_PLUGIN_TOKEN_PATH='/opt/other plugin/it'\"'\"'s here'",
+    "",
+    "# written by another hook: ünïcode, tabs\tand trailing spaces   ",
+    "export CLAUDE_PLUGIN_DATA='/plugins/data/another-plugin'",
+    "export CODEX_COMPANION_EXTRA='not one of ours'",
+    "PATH=\"$PATH:/opt/bin\""
+  ];
+  // What earlier plugin versions left behind: our block appended on every start.
+  const stale = [
+    "export CODEX_COMPANION_SESSION_ID='sess-old'",
+    `export CODEX_COMPANION_TRANSCRIPT_PATH='${transcriptPath}'`,
+    `export CLAUDE_PLUGIN_DATA='${pluginDataDir}'`,
+    `export CODEX_COMPANION='${SCRIPT}'`
+  ];
+  fs.writeFileSync(envFile, [foreign[0], ...stale, ...foreign.slice(1), ...stale, ...stale].join("\n") + "\n", "utf8");
+  const start = (sessionId) =>
+    run("node", [SESSION_HOOK, "SessionStart"], {
+      cwd: repo,
+      env: { ...process.env, CLAUDE_ENV_FILE: envFile, CLAUDE_PLUGIN_DATA: pluginDataDir },
+      input: JSON.stringify({ hook_event_name: "SessionStart", session_id: sessionId, transcript_path: transcriptPath, cwd: repo })
+    });
+  const ours = (sessionId) => [
+    `export CODEX_COMPANION_SESSION_ID='${sessionId}'`,
+    `export CODEX_COMPANION_TRANSCRIPT_PATH='${transcriptPath}'`,
+    `export CLAUDE_PLUGIN_DATA='${pluginDataDir}'`,
+    `export CODEX_COMPANION='${SCRIPT}'`
+  ];
+  const expected = (sessionId) => [...foreign, ...ours(sessionId)].join("\n") + "\n";
+
+  // (a) Two starts leave exactly one line per name, and the stale copies are gone.
+  for (let i = 0; i < 2; i += 1) {
+    const result = start("sess-current");
+    assert.equal(result.status, 0, result.stderr);
+  }
+  assert.equal(fs.readFileSync(envFile, "utf8"), expected("sess-current"));
+  // An unchanged file is not rewritten at all.
+  const before = fs.statSync(envFile);
+  assert.equal(start("sess-current").status, 0);
+  const after = fs.statSync(envFile);
+  assert.equal(after.mtimeMs, before.mtimeMs);
+  if (process.platform !== "win32") {
+    assert.equal(after.ino, before.ino);
+  }
+
+  // (b) A changed value replaces the old line instead of adding another.
+  assert.equal(start("sess-next").status, 0);
+  // (c) Every line we do not own survives byte for byte, in order.
+  assert.equal(fs.readFileSync(envFile, "utf8"), expected("sess-next"));
+});
+
+test("session start keeps a symlinked env file a symlink", { skip: process.platform === "win32" }, () => {
+  const repo = makeTempDir();
+  const dir = makeTempDir();
+  const target = path.join(dir, "real-env.sh");
+  const link = path.join(dir, "claude-env.sh");
+  fs.writeFileSync(target, "export KEEP='me'\n", "utf8");
+  fs.symlinkSync(target, link);
+  const result = run("node", [SESSION_HOOK, "SessionStart"], {
+    cwd: repo,
+    env: { ...process.env, CLAUDE_ENV_FILE: link, CLAUDE_PLUGIN_DATA: makeTempDir() },
+    input: JSON.stringify({ hook_event_name: "SessionStart", session_id: "sess-link", cwd: repo })
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(fs.lstatSync(link).isSymbolicLink(), true);
+  assert.match(fs.readFileSync(target, "utf8"), /^export KEEP='me'\nexport CODEX_COMPANION_SESSION_ID='sess-link'\n/);
+});
+
 test("write task output focuses on the Codex result without generic follow-up hints", () => {
   const repo = makeTempDir();
   const binDir = makeTempDir();
