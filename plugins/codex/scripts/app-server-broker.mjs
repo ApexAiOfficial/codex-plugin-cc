@@ -69,11 +69,11 @@ function writePidFile(pidFile) {
 async function main() {
   const [subcommand, ...argv] = process.argv.slice(2);
   if (subcommand !== "serve") {
-    throw new Error("Usage: node scripts/app-server-broker.mjs serve --endpoint <value> [--cwd <path>] [--pid-file <path>]");
+    throw new Error("Usage: node scripts/app-server-broker.mjs serve --endpoint <value> [--cwd <path>] [--pid-file <path>] [--state-file <path>]");
   }
 
   const { options } = parseArgs(argv, {
-    valueOptions: ["cwd", "pid-file", "endpoint"]
+    valueOptions: ["cwd", "pid-file", "endpoint", "state-file"]
   });
 
   if (!options.endpoint) {
@@ -84,6 +84,8 @@ async function main() {
   const endpoint = String(options.endpoint);
   const listenTarget = parseBrokerEndpoint(endpoint);
   const pidFile = options["pid-file"] ? path.resolve(options["pid-file"]) : null;
+  // The workspace's broker.json, written by whoever started this broker once it was ready.
+  const stateFile = options["state-file"] ? path.resolve(options["state-file"]) : null;
   writePidFile(pidFile);
 
   const appClient = await CodexAppServerClient.connect(cwd, { disableBroker: true });
@@ -220,19 +222,44 @@ async function main() {
     }
   }
 
-  async function shutdown(server) {
-    terminating = true;
-    for (const socket of sockets) {
-      socket.end();
+  /** Remove broker.json if it still records this broker, so no caller probes a broker that is gone. */
+  function clearOwnRecord() {
+    if (!stateFile) {
+      return;
     }
-    await appClient.close().catch(() => {});
-    await new Promise((resolve) => server.close(resolve));
-    if (listenTarget.kind === "unix" && fs.existsSync(listenTarget.path)) {
-      fs.unlinkSync(listenTarget.path);
+    try {
+      if (JSON.parse(fs.readFileSync(stateFile, "utf8"))?.endpoint === endpoint) {
+        fs.rmSync(stateFile, { force: true });
+      }
+    } catch {
+      // Missing, unreadable, or already replaced: nothing of ours to remove.
     }
-    if (pidFile && fs.existsSync(pidFile)) {
-      fs.unlinkSync(pidFile);
-    }
+  }
+
+  // Shutdown runs once, whichever of broker/shutdown, idle exit, app-server exit or a signal asks
+  // first, and every step is bounded: the app-server close escalates to SIGKILL and gives up after
+  // a deadline, and clients that do not close their end are disconnected.
+  let shutdownPromise = null;
+  function shutdown(server) {
+    shutdownPromise ??= (async () => {
+      terminating = true;
+      clearOwnRecord();
+      for (const socket of sockets) {
+        socket.end();
+      }
+      await appClient.close().catch(() => {});
+      for (const socket of sockets) {
+        socket.destroy();
+      }
+      await new Promise((resolve) => server.close(() => resolve(undefined)));
+      if (listenTarget.kind === "unix") {
+        fs.rmSync(listenTarget.path, { force: true });
+      }
+      if (pidFile) {
+        fs.rmSync(pidFile, { force: true });
+      }
+    })();
+    return shutdownPromise;
   }
 
   appClient.setNotificationHandler(routeNotification);

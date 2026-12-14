@@ -7,7 +7,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createBrokerEndpoint, parseBrokerEndpoint } from "./broker-endpoint.mjs";
 import { withFileLockAsync } from "./locking.mjs";
-import { getProcessStartMarker, probeProcessIdentity, terminateRecordedProcessTree } from "./process.mjs";
+import { getProcessStartMarker, probeProcessIdentity, stopChildProcessTree } from "./process.mjs";
 import { resolveStateDir } from "./state.mjs";
 
 export const PID_FILE_ENV = "CODEX_COMPANION_APP_SERVER_PID_FILE";
@@ -18,6 +18,7 @@ const BROKER_LOCK_FILE = "broker.lock";
 // purpose, and a miss only ever means "use a private app-server this time", never "kill it".
 const EXISTING_BROKER_PROBE_MS = 3000;
 const NEW_BROKER_READY_MS = 8000;
+const SHUTDOWN_ANSWER_MS = 1500;
 const BROKER_COMMAND_HINT = "app-server-broker.mjs";
 
 export function createBrokerSessionDir(prefix = "cxc-") {
@@ -57,6 +58,16 @@ export async function sendBrokerShutdown(endpoint, options = {}) {
     let answered = false;
     let buffer = "";
     const socket = connectToEndpoint(endpoint);
+    // Connected but unanswered: the broker is alive and slow, so treat it as declining. Callers
+    // (SessionEnd, with 5 s in all) then leave it alone instead of waiting or killing it.
+    const timer = setTimeout(() => {
+      if (!answered) {
+        answered = true;
+        socket.destroy();
+        resolve({ shutdown: false, timedOut: true });
+      }
+    }, options.timeoutMs ?? SHUTDOWN_ANSWER_MS);
+    socket.on("close", () => clearTimeout(timer));
     socket.setEncoding("utf8");
     socket.on("connect", () => {
       socket.write(`${JSON.stringify({ id: 1, method: "broker/shutdown", params: options.ifIdle ? { ifIdle: true } : {} })}\n`);
@@ -82,9 +93,11 @@ export async function sendBrokerShutdown(endpoint, options = {}) {
   });
 }
 
-export function spawnBrokerProcess({ scriptPath, cwd, endpoint, pidFile, logFile, env = process.env }) {
+export function spawnBrokerProcess({ scriptPath, cwd, endpoint, pidFile, logFile, stateFile = null, env = process.env }) {
   const logFd = fs.openSync(logFile, "a");
-  const child = spawn(process.execPath, [scriptPath, "serve", "--endpoint", endpoint, "--cwd", cwd, "--pid-file", pidFile], {
+  // The broker removes its own broker.json record (`--state-file`) when it exits.
+  const args = [scriptPath, "serve", "--endpoint", endpoint, "--cwd", cwd, "--pid-file", pidFile, ...(stateFile ? ["--state-file", stateFile] : [])];
+  const child = spawn(process.execPath, args, {
     cwd,
     env,
     detached: true,
@@ -95,7 +108,7 @@ export function spawnBrokerProcess({ scriptPath, cwd, endpoint, pidFile, logFile
   return child;
 }
 
-function resolveBrokerStateFile(cwd) {
+export function resolveBrokerStateFile(cwd) {
   return path.join(resolveStateDir(cwd), BROKER_STATE_FILE);
 }
 
@@ -118,11 +131,17 @@ export function saveBrokerSession(cwd, session) {
   fs.writeFileSync(resolveBrokerStateFile(cwd), `${JSON.stringify(session, null, 2)}\n`, "utf8");
 }
 
-export function clearBrokerSession(cwd) {
+/**
+ * Remove the workspace's broker record. With `endpoint`, only a record of that broker is removed, so
+ * a caller never deletes the record of a newer broker that replaced the one it stopped.
+ */
+export function clearBrokerSession(cwd, options = {}) {
   const stateFile = resolveBrokerStateFile(cwd);
-  if (fs.existsSync(stateFile)) {
-    fs.unlinkSync(stateFile);
+  if (options.endpoint && loadBrokerSession(cwd)?.endpoint !== options.endpoint) {
+    return;
   }
+  // The broker removes its own record when it exits, so the file may vanish concurrently.
+  fs.rmSync(stateFile, { force: true });
 }
 
 async function isBrokerEndpointReady(endpoint, timeoutMs) {
@@ -168,7 +187,7 @@ async function acquireBrokerSession(cwd, options) {
       // Alive but not answering in time (busy, or wedged): leave it and its turn alone.
       return null;
     }
-    teardownBrokerSession({
+    await teardownBrokerSession({
       endpoint: existing.endpoint ?? null,
       pidFile: existing.pidFile ?? null,
       logFile: existing.logFile ?? null,
@@ -193,25 +212,11 @@ async function acquireBrokerSession(cwd, options) {
     endpoint,
     pidFile,
     logFile,
+    stateFile: resolveBrokerStateFile(cwd),
     env: options.env ?? process.env
   });
   const pid = child.pid ?? null;
   const pidMarker = getProcessStartMarker(pid);
-
-  const ready = await waitForBrokerEndpoint(endpoint, options.timeoutMs ?? NEW_BROKER_READY_MS);
-  if (!ready) {
-    // We spawned this process moments ago and know its identity, so stopping it is safe.
-    teardownBrokerSession({
-      endpoint,
-      pidFile,
-      logFile,
-      sessionDir,
-      pid,
-      killProcess: options.killProcess ?? ((target) => terminateRecordedProcessTree(target, pidMarker, { commandHint: BROKER_COMMAND_HINT }))
-    });
-    return null;
-  }
-
   const session = {
     endpoint,
     pidFile,
@@ -220,25 +225,47 @@ async function acquireBrokerSession(cwd, options) {
     pid,
     pidMarker
   };
+
+  const ready = await waitForBrokerEndpoint(endpoint, options.timeoutMs ?? NEW_BROKER_READY_MS);
+  if (!ready) {
+    // We spawned this process moments ago and have not reaped it, so stopping it, with its process
+    // group (its app-server), is safe; the stop waits for its exit and escalates to SIGKILL (#753).
+    const stopBroker = options.stopBroker ?? ((spawned) => stopChildProcessTree(spawned, { graceMs: options.stopGraceMs }));
+    const { removed } = await teardownBrokerSession({ ...session, stop: () => stopBroker(child) });
+    if (!removed) {
+      // It could not be stopped. Record it instead of forgetting it: the next caller uses it if it
+      // became ready after all, and SessionEnd stops it.
+      saveBrokerSession(cwd, session);
+    }
+    return null;
+  }
+
   saveBrokerSession(cwd, session);
   return session;
 }
 
-export function teardownBrokerSession({ endpoint = null, pidFile, logFile, sessionDir = null, pid = null, killProcess = null }) {
-  if (Number.isFinite(pid) && killProcess) {
+/**
+ * Stop a broker (when `stop` is given) and remove its files. The files are its only handle, so they
+ * are removed only once the broker is known to be gone: a failed or unverifiable stop keeps them,
+ * and the result says so (`removed: false`, with the stop's reason).
+ */
+export async function teardownBrokerSession({ endpoint = null, pidFile, logFile, sessionDir = null, pid = null, stop = null }) {
+  if (Number.isFinite(pid) && stop) {
+    let outcome;
     try {
-      killProcess(pid);
-    } catch {
-      // Ignore missing or already-exited broker processes.
+      outcome = await stop(pid);
+    } catch (error) {
+      outcome = { stopped: false, reason: "stop-failed", error: error instanceof Error ? error.message : String(error) };
+    }
+    if (!outcome?.stopped) {
+      return { removed: false, ...outcome };
     }
   }
 
-  if (pidFile && fs.existsSync(pidFile)) {
-    fs.unlinkSync(pidFile);
-  }
-
-  if (logFile && fs.existsSync(logFile)) {
-    fs.unlinkSync(logFile);
+  for (const file of [pidFile, logFile]) {
+    if (file) {
+      fs.rmSync(file, { force: true });
+    }
   }
 
   if (endpoint) {
@@ -260,4 +287,5 @@ export function teardownBrokerSession({ endpoint = null, pidFile, logFile, sessi
       // Ignore non-empty or missing directories.
     }
   }
+  return { removed: true };
 }

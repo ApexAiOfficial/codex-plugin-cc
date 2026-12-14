@@ -31,6 +31,11 @@ function complete(threadId, turnId, text) {
   send({ method: "turn/completed", params: { threadId, turn: turn(turnId, "completed") } });
 }
 log({ event: "start", mode: MODE });
+if (MODE === "ignore-term") {
+  // An app-server that neither exits on stdin EOF nor on SIGTERM (a wedged process).
+  process.on("SIGTERM", () => log({ event: "sigterm-ignored" }));
+  setInterval(() => {}, 1000);
+}
 
 readline.createInterface({ input: process.stdin }).on("line", (line) => {
   if (!line.trim()) return;
@@ -40,6 +45,8 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
   const p = message.params || {};
   switch (message.method) {
     case "initialize":
+      // A broker whose app-server never initializes never listens, so it misses its readiness wait.
+      if (MODE === "hang-initialize") return;
       return send({ id: message.id, result: { userAgent: "substrate-fake" } });
     case "account/rateLimits/read": {
       if (MODE === "rate-limits-unsupported") {

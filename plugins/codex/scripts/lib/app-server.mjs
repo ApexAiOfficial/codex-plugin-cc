@@ -35,6 +35,11 @@ export function resolveCodexBinary(env = process.env) {
 // notifications after an immediate response. This bound only catches a wedged transport.
 const DEFAULT_RPC_TIMEOUT_MS = 120000;
 const COMMAND_EXEC_GRACE_MS = 60000;
+// Closing a spawned app-server: stdin EOF, then SIGTERM, then SIGKILL; never waiting longer than the
+// deadline in all, so a wedged app-server cannot keep the broker or a worker from exiting.
+const CLOSE_TERM_MS = 50;
+const CLOSE_KILL_MS = 2000;
+const CLOSE_DEADLINE_MS = 4000;
 
 /** Wall-clock budget for one request; 0 disables. command/exec runs to completion before replying. */
 export function resolveRpcTimeoutMs(method, params, override) {
@@ -103,6 +108,8 @@ class AppServerClientBase {
     this.notificationHandler = null;
     this.lineBuffer = "";
     this.transport = "unknown";
+    /** @type {Promise<void> | null} */
+    this.closing = null;
 
     this.exitPromise = new Promise((resolve) => {
       this.resolveExit = resolve;
@@ -301,12 +308,12 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
     this.notify("initialized", {});
   }
 
-  async close() {
-    if (this.closed) {
-      await this.exitPromise;
-      return;
-    }
+  close() {
+    this.closing ??= this.closeOnce();
+    return this.closing;
+  }
 
+  async closeOnce() {
     this.closed = true;
     // Bounded: queued capacity observations get a final flush before the connection goes away.
     await this.capacityObserver?.drain();
@@ -315,28 +322,43 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
       this.readline.close();
     }
 
-    if (this.proc && !this.proc.killed) {
-      this.proc.stdin.end();
-      setTimeout(() => {
-        if (this.proc && !this.proc.killed && this.proc.exitCode === null) {
-          // On Windows with shell: true, the direct child is cmd.exe.
-          // Use terminateProcessTree to kill the entire tree including
-          // the grandchild node process.
-          if (process.platform === "win32") {
-            try {
-              terminateProcessTree(this.proc.pid);
-            } catch {
-              // Best-effort cleanup inside an unref'd timer — swallow errors
-              // to avoid crashing the host process during shutdown.
-            }
-          } else {
-            this.proc.kill("SIGTERM");
-          }
-        }
-      }, 50).unref?.();
+    const proc = this.proc;
+    const running = () => Boolean(proc) && proc.exitCode === null && proc.signalCode === null;
+    const timers = [];
+    if (running()) {
+      proc.stdin.end();
+      timers.push(setTimeout(() => running() && this.signalAppServer("SIGTERM"), CLOSE_TERM_MS));
+      timers.push(setTimeout(() => running() && this.signalAppServer("SIGKILL"), CLOSE_KILL_MS));
     }
 
-    await this.exitPromise;
+    let deadline = null;
+    const exited = await Promise.race([
+      this.exitPromise.then(() => true),
+      new Promise((resolve) => {
+        deadline = setTimeout(() => resolve(false), CLOSE_DEADLINE_MS);
+      })
+    ]);
+    clearTimeout(deadline);
+    for (const timer of timers) {
+      clearTimeout(timer);
+    }
+    if (!exited) {
+      // Give up waiting; anything still pending on this connection fails instead of hanging.
+      this.handleExit(createProtocolError(`codex app-server did not exit within ${CLOSE_DEADLINE_MS}ms of being closed.`));
+    }
+  }
+
+  signalAppServer(signal) {
+    try {
+      if (process.platform === "win32") {
+        // With shell: true the direct child is cmd.exe: taskkill /T /F stops the whole tree.
+        terminateProcessTree(this.proc.pid);
+      } else {
+        this.proc.kill(signal);
+      }
+    } catch {
+      // Already gone, or not ours to signal any more; the deadline still bounds the wait.
+    }
   }
 
   sendMessage(message) {

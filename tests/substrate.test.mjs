@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { initGitRepo, makeTempDir } from "./helpers.mjs";
 import { installSubstrateFake } from "./substrate-fake.mjs";
 import { CodexAppServerClient } from "../plugins/codex/scripts/lib/app-server.mjs";
+import { createBrokerEndpoint } from "../plugins/codex/scripts/lib/broker-endpoint.mjs";
 import { ensureBrokerSession, loadBrokerSession, saveBrokerSession, sendBrokerShutdown } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
 import { runAppServerTurn } from "../plugins/codex/scripts/lib/codex.mjs";
 import { getProcessStartMarker, isProcessAlive } from "../plugins/codex/scripts/lib/process.mjs";
@@ -16,6 +17,7 @@ import { resolveTicketFile } from "../plugins/codex/scripts/lib/state.mjs";
 import { run } from "./helpers.mjs";
 
 const SCRIPT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "plugins", "codex", "scripts", "codex-companion.mjs");
+const SESSION_HOOK = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "plugins", "codex", "scripts", "session-lifecycle-hook.mjs");
 
 // Regression tests for the transport/broker substrate, cross-checked against upstream reports:
 // openai/codex-plugin-cc #302 (unbounded waits), #453 (zombie broker), #574 (false success),
@@ -249,6 +251,7 @@ test("a broker exits when its app-server dies, and the next caller gets a health
     const appServerPid = await waitFor(() => fake.entries().filter((entry) => entry.event === "start").at(-1)?.pid);
     process.kill(appServerPid, "SIGKILL");
     await waitFor(() => !isProcessAlive(first.pid));
+    assert.equal(loadBrokerSession(dir), null, "the exiting broker removed its record");
     const second = await ensureBrokerSession(dir, { env: process.env });
     assert.ok(second && second.pid !== first.pid);
     const client = await CodexAppServerClient.connect(dir, { brokerEndpoint: second.endpoint });
@@ -320,6 +323,180 @@ test("concurrent callers share one broker instead of racing to create several", 
     assert.equal(endpoints.size, 1, `expected one shared broker, got ${[...endpoints].join(", ")}`);
     assert.ok(fs.existsSync(loadBrokerSession(dir).pidFile));
   }));
+
+/** Run the real SessionEnd hook as another Claude session would. Async, so this process keeps reaping its children. */
+function runSessionEndHook(cwd) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [SESSION_HOOK, "SessionEnd"], { cwd, env: process.env, stdio: ["pipe", "pipe", "pipe"] });
+    let stderr = "";
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk;
+    });
+    child.stdout.resume();
+    child.on("exit", (status) => resolve({ status, stderr }));
+    child.stdin.end(JSON.stringify({ hook_event_name: "SessionEnd", cwd }));
+  });
+}
+
+function shutDownBrokerAfter(t, dir) {
+  t.after(async () => {
+    const session = loadBrokerSession(dir);
+    if (session?.endpoint) {
+      await sendBrokerShutdown(session.endpoint).catch(() => {});
+    }
+  });
+}
+
+function appServerPids(since) {
+  return fake.entries().slice(since).filter((entry) => entry.event === "start").map((entry) => entry.pid);
+}
+
+// Regression (#543): the broker left broker.json behind when it exited by itself, so callers
+// probed (and SessionEnd tried to stop) a broker that no longer existed.
+test("a broker that exits on its own removes its broker.json", () =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "normal", CODEX_COMPANION_BROKER_IDLE_MS: "300" }, async () => {
+    const dir = repo();
+    const session = await ensureBrokerSession(dir, { env: process.env });
+    assert.ok(loadBrokerSession(dir));
+    const client = await CodexAppServerClient.connect(dir, { brokerEndpoint: session.endpoint });
+    await client.close();
+    await waitFor(() => !isProcessAlive(session.pid), { timeoutMs: 5000 });
+    assert.equal(loadBrokerSession(dir), null);
+  }));
+
+// Regression (#543): closing an app-server waited for its exit with no deadline, so one that
+// ignored stdin EOF and SIGTERM kept the broker (and any direct worker) from ever exiting.
+test("closing an app-server that ignores SIGTERM finishes within a bounded time", () =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "ignore-term" }, async () => {
+    const before = fake.entries().length;
+    const client = await CodexAppServerClient.connect(repo(), { disableBroker: true });
+    const [appServerPid] = appServerPids(before);
+    const started = Date.now();
+    let timer = null;
+    await Promise.race([
+      client.close(),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("close() did not finish within 8s")), 8000);
+      })
+    ]).finally(() => clearTimeout(timer));
+    assert.ok(Date.now() - started < 8000);
+    await waitFor(() => !isProcessAlive(appServerPid), { timeoutMs: 3000 });
+  }));
+
+test("a broker whose app-server ignores SIGTERM still exits after a shutdown request", () =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "ignore-term" }, async () => {
+    const dir = repo();
+    const before = fake.entries().length;
+    const session = await ensureBrokerSession(dir, { env: process.env });
+    const [appServerPid] = appServerPids(before);
+    assert.deepEqual(await sendBrokerShutdown(session.endpoint), { shutdown: true });
+    await waitFor(() => !isProcessAlive(session.pid), { timeoutMs: 8000 });
+    await waitFor(() => !isProcessAlive(appServerPid), { timeoutMs: 3000 });
+    assert.equal(loadBrokerSession(dir), null);
+  }));
+
+// ------------------------------------------------------------------------------------------
+// A fresh broker that misses its readiness wait (#753)
+
+/** Capture the session dir ensureBrokerSession creates, so the test can find the broker's files. */
+function capturingEndpoint() {
+  const captured = { sessionDir: null };
+  return {
+    captured,
+    createBrokerEndpoint: (sessionDir, platform) => {
+      captured.sessionDir = sessionDir;
+      return createBrokerEndpoint(sessionDir, platform);
+    }
+  };
+}
+
+test("a fresh broker that misses readiness is stopped with its app-server, and nothing is left behind", () =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "hang-initialize" }, async () => {
+    const dir = repo();
+    const before = fake.entries().length;
+    const { captured, createBrokerEndpoint: endpointFactory } = capturingEndpoint();
+    // Long enough for the broker and its app-server to start even on a loaded machine, so the
+    // stop is shown to reach the app-server (the readiness wait itself can never succeed here).
+    const attempt = ensureBrokerSession(dir, { env: process.env, timeoutMs: 4000, createBrokerEndpoint: endpointFactory });
+    const brokerPid = await waitFor(() => {
+      const pidFile = captured.sessionDir && path.join(captured.sessionDir, "broker.pid");
+      return pidFile && fs.existsSync(pidFile) ? Number(fs.readFileSync(pidFile, "utf8").trim()) || null : null;
+    });
+    const appServerPid = await waitFor(() => appServerPids(before)[0]);
+    assert.equal(await attempt, null, "the caller falls back to a private app-server");
+    assert.equal(isProcessAlive(brokerPid), false, "the broker is gone when the call returns");
+    await waitFor(() => !isProcessAlive(appServerPid), { timeoutMs: 3000 });
+    assert.equal(fs.existsSync(captured.sessionDir), false, "its session dir was removed");
+    assert.equal(loadBrokerSession(dir), null);
+  }));
+
+/** A stand-in broker that never listens; it reports its pid (and its child's) on each start. */
+function stubBroker({ ignoreTerm }) {
+  const dir = makeTempDir();
+  const report = path.join(dir, "starts.jsonl");
+  const script = path.join(dir, "stub-broker.cjs");
+  fs.writeFileSync(
+    script,
+    `const fs = require("node:fs");
+const { spawn } = require("node:child_process");
+${ignoreTerm ? 'process.on("SIGTERM", () => {});' : ""}
+const child = spawn(process.execPath, ["-e", ${JSON.stringify(`${ignoreTerm ? "process.on('SIGTERM', () => {}); " : ""}setInterval(() => {}, 1000)`)}], { stdio: "ignore" });
+fs.appendFileSync(${JSON.stringify(report)}, JSON.stringify({ pid: process.pid, child: child.pid }) + "\\n");
+setInterval(() => {}, 1000);
+`
+  );
+  const starts = () => (fs.existsSync(report) ? fs.readFileSync(report, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)) : []);
+  return { script, starts };
+}
+
+function killAfter(t, pids) {
+  t.after(() => {
+    for (const pid of pids()) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // Already gone.
+      }
+    }
+  });
+}
+
+test("a fresh broker that ignores SIGTERM after missing readiness is killed, process group included", { skip: process.platform === "win32" }, async (t) => {
+  const dir = repo();
+  const stub = stubBroker({ ignoreTerm: true });
+  killAfter(t, () => stub.starts().flatMap((start) => [start.pid, start.child]));
+  const { captured, createBrokerEndpoint: endpointFactory } = capturingEndpoint();
+  const session = await ensureBrokerSession(dir, { env: process.env, scriptPath: stub.script, timeoutMs: 500, stopGraceMs: 300, createBrokerEndpoint: endpointFactory });
+  assert.equal(session, null);
+  const [start] = stub.starts();
+  assert.ok(start, "the stub broker started");
+  assert.equal(isProcessAlive(start.pid), false, "SIGTERM was ignored, so it was killed before the call returned");
+  await waitFor(() => !isProcessAlive(start.child), { timeoutMs: 3000 });
+  assert.equal(fs.existsSync(captured.sessionDir), false);
+  assert.equal(loadBrokerSession(dir), null);
+});
+
+test("a fresh broker that cannot be stopped is recorded, never stranded, and SessionEnd stops it later", async (t) => {
+  const dir = repo();
+  const stub = stubBroker({ ignoreTerm: false });
+  killAfter(t, () => stub.starts().flatMap((start) => [start.pid, start.child]));
+  const failingStop = async () => ({ stopped: false, reason: "simulated failure" });
+  const session = await ensureBrokerSession(dir, { env: process.env, scriptPath: stub.script, timeoutMs: 500, stopBroker: failingStop });
+  assert.equal(session, null);
+  const [start] = stub.starts();
+  assert.equal(isProcessAlive(start.pid), true);
+  const record = loadBrokerSession(dir);
+  assert.equal(record?.pid, start.pid, "the live broker is recorded instead of forgotten");
+  assert.equal(fs.existsSync(record.sessionDir), true, "its files were kept");
+  // The next caller sees a live, unresponsive broker: it neither kills it nor starts a second one.
+  assert.equal(await ensureBrokerSession(dir, { env: process.env, scriptPath: stub.script, probeTimeoutMs: 200, timeoutMs: 500 }), null);
+  assert.equal(stub.starts().length, 1);
+  const ended = await runSessionEndHook(dir);
+  assert.equal(ended.status, 0, ended.stderr);
+  await waitFor(() => !isProcessAlive(start.pid), { timeoutMs: 3000 });
+  assert.equal(loadBrokerSession(dir), null);
+  assert.equal(fs.existsSync(record.sessionDir), false);
+});
 
 // ------------------------------------------------------------------------------------------
 // Ticket continuity when a thread cannot be resumed

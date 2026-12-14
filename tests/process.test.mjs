@@ -1,12 +1,15 @@
+import process from "node:process";
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 
-import { terminateProcessTree } from "../plugins/codex/scripts/lib/process.mjs";
+import { getProcessStartMarker, isProcessAlive, stopRecordedProcessTree, terminateProcessTree } from "../plugins/codex/scripts/lib/process.mjs";
 
 test("terminateProcessTree uses taskkill on Windows", () => {
   let captured = null;
   const outcome = terminateProcessTree(1234, {
     platform: "win32",
+    env: {},
     runCommandImpl(command, args) {
       captured = { command, args };
       return {
@@ -25,8 +28,8 @@ test("terminateProcessTree uses taskkill on Windows", () => {
   });
 
   assert.deepEqual(captured, {
-    command: "taskkill",
-    args: ["/PID", "1234", "/T", "/F"]
+    command: "taskkill.exe",
+    args: ["/T", "/F", "/PID", "1234"]
   });
   assert.equal(outcome.delivered, true);
   assert.equal(outcome.method, "taskkill");
@@ -52,4 +55,82 @@ test("terminateProcessTree treats missing Windows processes as already stopped",
   assert.equal(outcome.method, "taskkill");
   assert.equal(outcome.result.status, 128);
   assert.match(outcome.result.stdout, /not found/i);
+});
+
+// Regression (#753, upstream #525): under Claude Code on Windows, SHELL is Git Bash, which rewrites
+// "/PID" into a path, so a taskkill run through it failed and the broker survived.
+test("terminateProcessTree runs taskkill directly, never through the shell named in SHELL", () => {
+  let captured = null;
+  terminateProcessTree(1234, {
+    platform: "win32",
+    env: { SystemRoot: "C:\\Windows", SHELL: "C:\\Program Files\\Git\\bin\\bash.exe" },
+    runCommandImpl(command, args, options) {
+      captured = { command, args, shell: options?.shell };
+      return { command, args, status: 0, signal: null, stdout: "", stderr: "", error: null };
+    }
+  });
+  assert.equal(captured.shell, false, "taskkill must not run through a shell");
+  assert.equal(captured.command, "C:\\Windows\\System32\\taskkill.exe");
+  assert.deepEqual(captured.args, ["/T", "/F", "/PID", "1234"]);
+});
+
+test("a failed Windows taskkill is reported, not mistaken for a stopped process", () => {
+  assert.throws(
+    () =>
+      terminateProcessTree(1234, {
+        platform: "win32",
+        env: {},
+        runCommandImpl: (command, args) => ({ command, args, status: 1, signal: null, stdout: "", stderr: "ERROR: Access is denied.", error: null })
+      }),
+    /Access is denied/
+  );
+});
+
+// A process tree that ignores SIGTERM: a leader in its own process group plus a child in that group.
+function spawnStubbornTree() {
+  const source = `
+    process.on("SIGTERM", () => {});
+    const { spawn } = require("node:child_process");
+    const child = spawn(process.execPath, ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    process.stdout.write(String(child.pid) + "\\n");
+    setInterval(() => {}, 1000);
+  `;
+  const leader = spawn(process.execPath, ["-e", source], { detached: true, stdio: ["ignore", "pipe", "ignore"] });
+  return new Promise((resolve) => {
+    leader.stdout.once("data", (chunk) => resolve({ leader, childPid: Number(String(chunk).trim()) }));
+  });
+}
+
+test("stopRecordedProcessTree escalates to SIGKILL for a tree that ignores SIGTERM, and waits for it", { skip: process.platform === "win32" }, async (t) => {
+  const { leader, childPid } = await spawnStubbornTree();
+  t.after(() => {
+    for (const pid of [-leader.pid, childPid]) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // Already gone.
+      }
+    }
+  });
+  const outcome = await stopRecordedProcessTree(leader.pid, getProcessStartMarker(leader.pid), { graceMs: 300, killWaitMs: 2000 });
+  assert.equal(outcome.stopped, true, JSON.stringify(outcome));
+  assert.equal(outcome.method, "SIGKILL");
+  // Stopped means exited; this test process still has to reap its child before the pid is free.
+  if (leader.exitCode === null && leader.signalCode === null) {
+    await new Promise((resolve) => leader.once("exit", resolve));
+  }
+  assert.equal(leader.signalCode, "SIGKILL", "the leader died of the SIGKILL");
+  const deadline = Date.now() + 2000;
+  while (isProcessAlive(childPid) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.equal(isProcessAlive(childPid), false, "its process-group member is gone too");
+});
+
+test("stopRecordedProcessTree reports a process it may not signal as not stopped", async () => {
+  const outcome = await stopRecordedProcessTree(process.pid, "not-this-incarnation", { graceMs: 100 });
+  assert.equal(outcome.stopped, true, "a different incarnation means the recorded one is gone");
+  const unknown = await stopRecordedProcessTree(process.pid, null, { graceMs: 100 });
+  assert.equal(unknown.stopped, false, "identity unknown: nothing is signalled and nothing is claimed");
+  assert.equal(isProcessAlive(process.pid), true);
 });

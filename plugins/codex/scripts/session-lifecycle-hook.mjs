@@ -5,7 +5,7 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
-import { terminateRecordedProcessTree } from "./lib/process.mjs";
+import { stopRecordedProcessTree } from "./lib/process.mjs";
 import { BROKER_ENDPOINT_ENV } from "./lib/app-server.mjs";
 import {
   clearBrokerSession,
@@ -85,28 +85,47 @@ async function handleSessionEnd(input) {
   const pid = brokerSession?.pid ?? null;
   const pidMarker = brokerSession?.pidMarker ?? null;
 
+  let shutdownAccepted = false;
   if (brokerEndpoint) {
     // The broker is per workspace, so another Claude session may still be using it. A busy broker
     // declines and later exits on its own once idle.
-    const { shutdown } = await sendBrokerShutdown(brokerEndpoint, { ifIdle: true });
-    if (!shutdown) {
+    let answer = await sendBrokerShutdown(brokerEndpoint, { ifIdle: true });
+    if (answer.unreachable) {
+      // Only an endpoint that stays unreachable means the broker cannot be asked.
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      answer = await sendBrokerShutdown(brokerEndpoint, { ifIdle: true });
+    }
+    if (!answer.shutdown) {
       return;
     }
+    shutdownAccepted = !answer.unreachable;
   }
 
   // Jobs are deliberately left alone. Background workers own a private app-server (not this
   // session's broker), so they finish and persist their results after the session ends. That
   // matters because SessionEnd also fires on /clear and resume, not only on a real exit.
-  teardownBrokerSession({
+  const teardown = await teardownBrokerSession({
     endpoint: brokerEndpoint,
     pidFile,
     logFile,
     sessionDir,
     pid,
-    // The broker normally exits on broker/shutdown; only signal the pid if it is still that broker.
-    killProcess: (target) => terminateRecordedProcessTree(target, pidMarker, { commandHint: "app-server-broker.mjs" })
+    // A broker that accepted broker/shutdown exits by itself: give it a moment, then stop it (and
+    // its app-server) only if the pid is still that broker. All of this fits the hook's 5 s.
+    stop: (target) =>
+      stopRecordedProcessTree(target, pidMarker, {
+        commandHint: "app-server-broker.mjs",
+        waitFirstMs: shutdownAccepted ? 1000 : 0,
+        graceMs: 1500,
+        killWaitMs: 500
+      })
   });
-  clearBrokerSession(cwd);
+  if (!teardown.removed) {
+    // Keep its record: it is the only handle on a broker that may still be running.
+    process.stderr.write(`[codex] The shared broker (pid ${pid}) could not be stopped (${teardown.reason ?? "unknown"}); its record was kept.\n`);
+    return;
+  }
+  clearBrokerSession(cwd, brokerEndpoint ? { endpoint: brokerEndpoint } : {});
 }
 
 async function main() {

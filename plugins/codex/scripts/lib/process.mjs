@@ -1,6 +1,12 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import path from "node:path";
 import process from "node:process";
+
+// Stopping a process tree: SIGTERM (taskkill /T /F on Windows), then SIGKILL after the grace period.
+const STOP_GRACE_MS = 2000;
+const STOP_KILL_WAIT_MS = 1000;
+const STOP_POLL_MS = 50;
 
 export function runCommand(command, args = [], options = {}) {
   const result = spawnSync(command, args, {
@@ -124,6 +130,10 @@ export function probeProcessIdentity(pid, marker, options = {}) {
   if (!isProcessAlive(pid)) {
     return "gone";
   }
+  if ((options.platform ?? process.platform) === "linux" && isLinuxZombie(pid)) {
+    // Exited, and only waiting for its parent to reap it.
+    return "gone";
+  }
   if (marker) {
     const current = getProcessStartMarker(pid, options);
     if (current == null) {
@@ -139,6 +149,15 @@ export function probeProcessIdentity(pid, marker, options = {}) {
     return commandLine.includes(options.commandHint) ? "same" : "different";
   }
   return "unknown";
+}
+
+function isLinuxZombie(pid) {
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+    return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0] === "Z";
+  } catch {
+    return false;
+  }
 }
 
 /** Kill-safety check: true only when the process is verified to be the one we recorded. */
@@ -172,9 +191,12 @@ export function terminateProcessTree(pid, options = {}) {
   const killImpl = options.killImpl ?? process.kill.bind(process);
 
   if (platform === "win32") {
-    const result = runCommandImpl("taskkill", ["/PID", String(pid), "/T", "/F"], {
+    // Never through a shell: under Claude Code, SHELL names Git Bash, which rewrites "/PID" into a
+    // path, so taskkill failed and the process survived (upstream #525).
+    const result = runCommandImpl(resolveTaskkill(options.env ?? process.env), ["/T", "/F", "/PID", String(pid)], {
       cwd: options.cwd,
-      env: options.env
+      env: options.env,
+      shell: false
     });
 
     if (!result.error && result.status === 0) {
@@ -223,6 +245,138 @@ export function terminateProcessTree(pid, options = {}) {
 
     return { attempted: true, delivered: false, method: "process-group" };
   }
+}
+
+function resolveTaskkill(env) {
+  const systemRoot = env?.SystemRoot ?? env?.SYSTEMROOT ?? null;
+  return systemRoot ? path.win32.join(systemRoot, "System32", "taskkill.exe") : "taskkill.exe";
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitUntilGone(pid, marker, timeoutMs, options) {
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  // Identity was verified before signalling; while waiting, a marker check is cheap, but a
+  // command-line probe (Windows: a PowerShell process per poll) is not, so poll liveness only.
+  const probeOptions = marker ? options : { ...options, commandHint: null };
+  for (;;) {
+    const identity = probeProcessIdentity(pid, marker, probeOptions);
+    if (identity === "gone" || identity === "different") {
+      return true;
+    }
+    if (Date.now() >= deadline) {
+      return false;
+    }
+    await sleep(STOP_POLL_MS);
+  }
+}
+
+function forceKillTree(pid, killImpl) {
+  for (const target of [-pid, pid]) {
+    try {
+      killImpl(target, "SIGKILL");
+      return;
+    } catch {
+      // Not a process group leader (or already gone); try the process itself.
+    }
+  }
+}
+
+/**
+ * Stop a recorded process tree and wait until it is gone: SIGTERM to its process group (taskkill
+ * /T /F on Windows), then SIGKILL after `graceMs`. Only a process verified to be the recorded
+ * incarnation is ever signalled (fail closed). `stopped` is true only once that process is provably
+ * gone; a failed, refused or unverifiable stop says so instead of pretending.
+ * `waitFirstMs` first gives a process that was asked to exit a chance to do so on its own.
+ */
+export async function stopRecordedProcessTree(pid, marker, options = {}) {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return { stopped: true, reason: "no-pid" };
+  }
+  if (options.waitFirstMs > 0 && (await waitUntilGone(pid, marker, options.waitFirstMs, options))) {
+    return { stopped: true, reason: "exited" };
+  }
+  const identity = probeProcessIdentity(pid, marker, options);
+  if (identity === "gone" || identity === "different") {
+    return { stopped: true, reason: identity === "gone" ? "not-running" : "pid-reused" };
+  }
+  if (identity === "unknown") {
+    return { stopped: false, reason: "identity-unknown" };
+  }
+  let method;
+  try {
+    method = terminateProcessTree(pid, options).method;
+  } catch (error) {
+    if (await waitUntilGone(pid, marker, 0, options)) {
+      return { stopped: true, reason: "exited" };
+    }
+    return { stopped: false, reason: "kill-failed", error: error instanceof Error ? error.message : String(error) };
+  }
+  if (await waitUntilGone(pid, marker, options.graceMs ?? STOP_GRACE_MS, options)) {
+    return { stopped: true, method };
+  }
+  const platform = options.platform ?? process.platform;
+  if (platform !== "win32" && probeProcessIdentity(pid, marker, options) === "same") {
+    forceKillTree(pid, options.killImpl ?? process.kill.bind(process));
+    if (await waitUntilGone(pid, marker, options.killWaitMs ?? STOP_KILL_WAIT_MS, options)) {
+      return { stopped: true, method: "SIGKILL" };
+    }
+  }
+  return { stopped: false, reason: "still-running" };
+}
+
+function hasExited(child) {
+  return child.exitCode !== null || child.signalCode !== null;
+}
+
+function waitForChildExit(child, timeoutMs) {
+  if (hasExited(child)) {
+    return Promise.resolve(true);
+  }
+  return new Promise((resolve) => {
+    const onExit = () => {
+      clearTimeout(timer);
+      resolve(true);
+    };
+    const timer = setTimeout(() => {
+      child.off("exit", onExit);
+      resolve(hasExited(child));
+    }, Math.max(0, timeoutMs));
+    child.once("exit", onExit);
+  });
+}
+
+/**
+ * Stop a child this process spawned, with its process group, and wait for its exit event. No
+ * identity check is needed: a child that has not been reaped yet cannot have had its pid reused.
+ * After its exit nothing is signalled any more, for the same reason.
+ */
+export async function stopChildProcessTree(child, options = {}) {
+  if (!Number.isInteger(child?.pid) || hasExited(child)) {
+    return { stopped: true, reason: "not-running" };
+  }
+  let method;
+  try {
+    method = terminateProcessTree(child.pid, options).method;
+  } catch (error) {
+    if (await waitForChildExit(child, 0)) {
+      return { stopped: true, reason: "exited" };
+    }
+    return { stopped: false, reason: "kill-failed", error: error instanceof Error ? error.message : String(error) };
+  }
+  if (await waitForChildExit(child, options.graceMs ?? STOP_GRACE_MS)) {
+    return { stopped: true, method };
+  }
+  const platform = options.platform ?? process.platform;
+  if (platform !== "win32" && !hasExited(child)) {
+    forceKillTree(child.pid, options.killImpl ?? process.kill.bind(process));
+    if (await waitForChildExit(child, options.killWaitMs ?? STOP_KILL_WAIT_MS)) {
+      return { stopped: true, method: "SIGKILL" };
+    }
+  }
+  return { stopped: false, reason: "still-running" };
 }
 
 export function formatCommandFailure(result) {
