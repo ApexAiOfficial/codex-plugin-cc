@@ -1,3 +1,5 @@
+// Modified by ApexAiOfficial from the original in openai/codex-plugin-cc (Apache-2.0). See NOTICE.
+
 export function parseArgs(argv, config = {}) {
   const multiValueOptions = new Set(config.multiValueOptions ?? []);
   const valueOptions = new Set([...(config.valueOptions ?? []), ...multiValueOptions]);

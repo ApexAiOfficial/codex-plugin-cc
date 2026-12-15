@@ -1,3 +1,5 @@
+// Modified by ApexAiOfficial from the original in openai/codex-plugin-cc (Apache-2.0). See NOTICE.
+
 import process from "node:process";
 import test from "node:test";
 import assert from "node:assert/strict";

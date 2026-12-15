@@ -1,3 +1,5 @@
+// Modified by ApexAiOfficial from the original in openai/codex-plugin-cc (Apache-2.0). See NOTICE.
+
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import process from "node:process";
