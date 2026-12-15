@@ -15,6 +15,29 @@ limitations under the License.
 This plugin is ApexAiOfficial's maintained fork of OpenAI's codex-plugin-cc
 (https://github.com/openai/codex-plugin-cc), published at
 https://github.com/ApexAiOfficial/codex-plugin-cc. ApexAiOfficial has modified
-the upstream files; the changes are listed in CHANGELOG.md in this directory.
-Modifications copyright 2026 ApexAiOfficial, under the same license. This fork
-is not an OpenAI product and is not endorsed by OpenAI.
+the upstream files listed below. Each one that can hold a comment opens with a
+comment saying so, and CHANGELOG.md in this directory describes the changes.
+Files this fork added are not listed. Modifications copyright 2026
+ApexAiOfficial, under the same license. This fork is not an OpenAI product and
+is not endorsed by OpenAI.
+
+Modified upstream files in this plugin directory:
+  .claude-plugin/plugin.json
+  CHANGELOG.md
+  scripts/app-server-broker.mjs
+  scripts/codex-companion.mjs
+  scripts/lib/app-server-protocol.d.ts
+  scripts/lib/app-server.mjs
+  scripts/lib/args.mjs
+  scripts/lib/broker-lifecycle.mjs
+  scripts/lib/codex.mjs
+  scripts/lib/job-control.mjs
+  scripts/lib/process.mjs
+  scripts/lib/render.mjs
+  scripts/lib/state.mjs
+  scripts/lib/tracked-jobs.mjs
+  scripts/session-lifecycle-hook.mjs
+  scripts/stop-review-gate-hook.mjs
+
+The repository's NOTICE lists the modified upstream files outside this
+directory (the marketplace, package files, README, tests and build config).

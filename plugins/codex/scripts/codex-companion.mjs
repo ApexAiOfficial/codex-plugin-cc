@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// Modified by ApexAiOfficial from the original in openai/codex-plugin-cc (Apache-2.0). See NOTICE.
 
 import fs from "node:fs";
 import path from "node:path";

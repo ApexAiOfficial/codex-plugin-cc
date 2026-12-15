@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Licence: every upstream file this fork has modified now says so (Apache-2.0 §4(b)). The 19 modified scripts, libraries and tests open with a one-line comment, and both `NOTICE` files list every modified upstream file, including the manifests, package files, README and build config that cannot hold a comment. `tests/notices.test.mjs` keeps the lists and the comments in step.
+
 ## 1.1.2 (2026-12-14): marketplace renamed to `codex-plugin-cc`; SessionStart env file fix
 
 - **Breaking install change:** the marketplace is now `codex-plugin-cc`, so the plugin installs as `codex@codex-plugin-cc` (`/plugin marketplace add ApexAiOfficial/codex-plugin-cc#v1.1.2`, then `/plugin install codex@codex-plugin-cc`). The plugin name is still `codex` and the commands are unchanged. Claude Code keeps a plugin's data per marketplace, in `~/.claude/plugins/data/codex-codex-plugin-cc`, and uninstalling an older `codex@openai-codex` install deletes its tickets and ticket worktrees. To keep them, move them first: `docs/maintainers/RUNBOOK.md`, "Move an install from `openai-codex` to `codex-plugin-cc`". The README's "Moving from upstream" covers switching from upstream's plugin.
