@@ -145,7 +145,7 @@ test("collectReviewContext skips broken untracked symlinks instead of crashing",
 
   assert.equal(target.mode, "working-tree");
   assert.match(context.content, /### broken-link/);
-  assert.match(context.content, /skipped: broken symlink or unreadable file/i);
+  assert.match(context.content, /### broken-link\n\(skipped: symbolic link, not followed\)/);
 });
 
 test("collectReviewContext falls back to lightweight context for larger adversarial reviews", () => {
@@ -209,4 +209,134 @@ test("collectReviewContext keeps untracked file content in lightweight working t
   assert.doesNotMatch(context.content, /TRACKED_MARKER_[AB]/);
   assert.match(context.content, /## Untracked Files/);
   assert.match(context.content, /UNTRACKED_RISK_MARKER/);
+});
+
+// Upstream #828: untracked files are read on the host before Codex's sandbox applies, so a link
+// must never pull a file from outside the repository into the review prompt.
+function makeRepoWithOutsideSentinel() {
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  fs.writeFileSync(path.join(cwd, "app.js"), "console.log('v1');\n");
+  run("git", ["add", "app.js"], { cwd });
+  run("git", ["commit", "-m", "init"], { cwd });
+  const outside = makeTempDir();
+  fs.writeFileSync(path.join(outside, "secret.txt"), "OUTSIDE_SENTINEL_828\n");
+  return { cwd, outside };
+}
+
+function untrackedSection(content) {
+  const start = content.indexOf("## Untracked Files");
+  assert.notEqual(start, -1, "the context has an untracked files section");
+  return content.slice(start);
+}
+
+/** Runs fn with fs.lstatSync wrapped so that, right after the check of `relativePath`, swap() runs. */
+function withSwapAfterCheck(cwd, relativePath, swap, fn) {
+  const target = fs.realpathSync(path.join(cwd, relativePath));
+  const original = fs.lstatSync;
+  let swapped = false;
+  fs.lstatSync = function patchedLstat(file, ...rest) {
+    const result = original.call(this, file, ...rest);
+    if (!swapped && typeof file === "string" && path.resolve(file) === path.resolve(path.join(cwd, relativePath))) {
+      swapped = true;
+      swap(target);
+    }
+    return result;
+  };
+  try {
+    return fn();
+  } finally {
+    fs.lstatSync = original;
+    assert.equal(swapped, true, "the swap ran");
+  }
+}
+
+test("untracked symlinks to files outside the repository are never read (upstream #828)", { skip: process.platform === "win32" }, () => {
+  const { cwd, outside } = makeRepoWithOutsideSentinel();
+  fs.symlinkSync(path.join(outside, "secret.txt"), path.join(cwd, "leak.txt"));
+  fs.symlinkSync(outside, path.join(cwd, "leak-dir"));
+  fs.symlinkSync("app.js", path.join(cwd, "inside-link.js"));
+
+  for (const options of [{}, { includeDiff: false }]) {
+    const context = collectReviewContext(cwd, resolveReviewTarget(cwd, { scope: "working-tree" }), options);
+    assert.doesNotMatch(context.content, /OUTSIDE_SENTINEL_828/);
+    assert.match(context.content, /### leak\.txt\n\(skipped: symbolic link, not followed\)/);
+    assert.match(context.content, /### leak-dir\n\(skipped: symbolic link, not followed\)/);
+    assert.match(context.content, /### inside-link\.js\n\(skipped: symbolic link, not followed\)/);
+  }
+});
+
+test("a file swapped for an outside link between the check and the read is not followed (upstream #828)", { skip: process.platform === "win32" }, () => {
+  const { cwd, outside } = makeRepoWithOutsideSentinel();
+  fs.writeFileSync(path.join(cwd, "swap.txt"), "harmless\n");
+
+  const context = withSwapAfterCheck(cwd, "swap.txt", (file) => {
+    fs.rmSync(file);
+    fs.symlinkSync(path.join(outside, "secret.txt"), file);
+  }, () => collectReviewContext(cwd, resolveReviewTarget(cwd, { scope: "working-tree" })));
+
+  assert.doesNotMatch(context.content, /OUTSIDE_SENTINEL_828/);
+  assert.doesNotMatch(context.content, /harmless/);
+  assert.match(context.content, /### swap\.txt\n\(skipped: changed while being read, not followed\)/);
+});
+
+test("a parent directory swapped for an outside link between the check and the read is not followed (upstream #828)", { skip: process.platform === "win32" }, () => {
+  const { cwd, outside } = makeRepoWithOutsideSentinel();
+  fs.mkdirSync(path.join(cwd, "sub"));
+  fs.writeFileSync(path.join(cwd, "sub", "secret.txt"), "harmless\n");
+
+  const context = withSwapAfterCheck(cwd, "sub/secret.txt", () => {
+    fs.renameSync(path.join(cwd, "sub"), path.join(cwd, "sub-moved"));
+    fs.symlinkSync(outside, path.join(cwd, "sub"));
+  }, () => collectReviewContext(cwd, resolveReviewTarget(cwd, { scope: "working-tree" })));
+
+  assert.doesNotMatch(context.content, /OUTSIDE_SENTINEL_828/);
+  assert.match(context.content, /### sub\/secret\.txt\n\(skipped: (outside the repository|changed while being read, not followed)\)/);
+});
+
+test("a file swapped for a FIFO between the check and the read is skipped without blocking (upstream #828)", { skip: process.platform === "win32" }, () => {
+  const { cwd } = makeRepoWithOutsideSentinel();
+  fs.writeFileSync(path.join(cwd, "pipe.txt"), "harmless\n");
+
+  const context = withSwapAfterCheck(cwd, "pipe.txt", (file) => {
+    fs.rmSync(file);
+    run("mkfifo", [file]);
+  }, () => collectReviewContext(cwd, resolveReviewTarget(cwd, { scope: "working-tree" })));
+
+  assert.match(context.content, /### pipe\.txt\n\(skipped: changed while being read, not followed\)/);
+});
+
+test("untracked file reads stay within a total byte budget and name every file left out (upstream #69, #405)", () => {
+  const { cwd } = makeRepoWithOutsideSentinel();
+  const line = "x".repeat(99) + "\n";
+  for (let index = 0; index < 300; index += 1) {
+    fs.writeFileSync(path.join(cwd, `file-${String(index).padStart(3, "0")}.txt`), line.repeat(10));
+  }
+
+  for (const options of [{}, { includeDiff: false }]) {
+    const context = collectReviewContext(cwd, resolveReviewTarget(cwd, { scope: "working-tree" }), options);
+    const section = untrackedSection(context.content);
+    const included = (section.match(/^```$/gm) ?? []).length / 2;
+    const skippedForBudget = (section.match(/\(skipped: not read: the 131072 byte budget for untracked files is used up\)/g) ?? []).length;
+    const listed = (section.match(/^### file-\d{3}\.txt$/gm) ?? []).length;
+
+    assert.equal(included, 131, "131 files of 1000 bytes fit in the 128 KiB budget");
+    assert.equal(listed, 200, "at most 200 files are listed");
+    assert.equal(skippedForBudget, 200 - 131);
+    assert.match(section, /Included the content of 131 of 300 untracked file\(s\), 131000 bytes\./);
+    assert.match(section, /100 more untracked file\(s\) are not listed here \(limit 200\); see Git Status\./);
+    assert.ok(section.length < 128 * 1024 + 32 * 1024, `the section stays bounded (${section.length} bytes)`);
+  }
+});
+
+test("untracked files with quoted or unusual names are read by their real name", { skip: process.platform === "win32" }, () => {
+  const { cwd } = makeRepoWithOutsideSentinel();
+  fs.writeFileSync(path.join(cwd, "café ✓.txt"), "UNICODE_NAME_MARKER\n");
+  fs.writeFileSync(path.join(cwd, "new\nline.txt"), "NEWLINE_NAME_MARKER\n");
+
+  const context = collectReviewContext(cwd, resolveReviewTarget(cwd, { scope: "working-tree" }));
+
+  assert.match(context.content, /### café ✓\.txt\n```\nUNICODE_NAME_MARKER\n```/);
+  assert.match(context.content, /### new\nline\.txt\n```\nNEWLINE_NAME_MARKER\n```/);
+  assert.doesNotMatch(context.content, /skipped: missing or unreadable/);
 });

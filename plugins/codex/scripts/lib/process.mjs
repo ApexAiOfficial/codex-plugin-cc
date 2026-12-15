@@ -10,17 +10,31 @@ const STOP_GRACE_MS = 2000;
 const STOP_KILL_WAIT_MS = 1000;
 const STOP_POLL_MS = 50;
 
+// Output cap for one captured command (stdout and stderr each). An explicit `maxBuffer: undefined`
+// would remove Node's own 1 MiB default and leave no limit at all, so the default is always set.
+export const DEFAULT_MAX_BUFFER = 64 * 1024 * 1024;
+
 export function runCommand(command, args = [], options = {}) {
+  const maxBuffer = options.maxBuffer ?? DEFAULT_MAX_BUFFER;
   const result = spawnSync(command, args, {
     cwd: options.cwd,
     env: options.env,
     encoding: "utf8",
     input: options.input,
-    maxBuffer: options.maxBuffer,
+    maxBuffer,
     stdio: options.stdio ?? "pipe",
     shell: options.shell ?? (process.platform === "win32" ? (process.env.SHELL || true) : false),
     windowsHide: true
   });
+
+  let error = result.error ?? null;
+  if (error && /** @type {NodeJS.ErrnoException} */ (error).code === "ENOBUFS") {
+    const overflow = /** @type {NodeJS.ErrnoException} */ (
+      new Error(`${command} ${args.join(" ")}: output exceeded the ${maxBuffer} byte limit and was cut off.`, { cause: error })
+    );
+    overflow.code = "ENOBUFS";
+    error = overflow;
+  }
 
   return {
     command,
@@ -29,7 +43,7 @@ export function runCommand(command, args = [], options = {}) {
     signal: result.signal ?? null,
     stdout: result.stdout ?? "",
     stderr: result.stderr ?? "",
-    error: result.error ?? null
+    error
   };
 }
 

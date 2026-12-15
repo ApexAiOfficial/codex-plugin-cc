@@ -136,3 +136,25 @@ test("stopRecordedProcessTree reports a process it may not signal as not stopped
   assert.equal(unknown.stopped, false, "identity unknown: nothing is signalled and nothing is claimed");
   assert.equal(isProcessAlive(process.pid), true);
 });
+
+// Upstream #744: an explicit `maxBuffer: undefined` removes Node's 1 MiB default and leaves no limit,
+// and plain omission brings back the 1 MiB cap that broke large reviews (#11, #151). The default is
+// a documented finite limit, a caller's smaller limit still applies, and an overflow says so.
+test("runCommand captures more than 1 MiB by default under a finite documented limit (upstream #744)", async () => {
+  const { runCommand: run, DEFAULT_MAX_BUFFER } = await import("../plugins/codex/scripts/lib/process.mjs");
+  assert.equal(DEFAULT_MAX_BUFFER, 64 * 1024 * 1024);
+  const bytes = 2 * 1024 * 1024;
+  const result = run(process.execPath, ["-e", `process.stdout.write("x".repeat(${bytes}))`], { shell: false });
+  assert.equal(result.error, null);
+  assert.equal(result.status, 0);
+  assert.equal(result.stdout.length, bytes);
+});
+
+test("runCommand keeps a caller's smaller maxBuffer and reports the overflow (upstream #744)", async () => {
+  const { runCommand: run, runCommandChecked } = await import("../plugins/codex/scripts/lib/process.mjs");
+  const args = ["-e", `process.stdout.write("x".repeat(${256 * 1024}))`];
+  const result = run(process.execPath, args, { shell: false, maxBuffer: 64 * 1024 });
+  assert.equal(result.error?.code, "ENOBUFS");
+  assert.match(result.error.message, /output exceeded the 65536 byte limit/);
+  assert.throws(() => runCommandChecked(process.execPath, args, { shell: false, maxBuffer: 64 * 1024 }), /output exceeded the 65536 byte limit/);
+});

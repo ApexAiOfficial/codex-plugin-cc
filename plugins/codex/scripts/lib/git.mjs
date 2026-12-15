@@ -4,7 +4,11 @@ import path from "node:path";
 import { isProbablyText } from "./fs.mjs";
 import { formatCommandFailure, runCommand, runCommandChecked } from "./process.mjs";
 
+// Untracked files are read on the host, before Codex's sandbox applies, so the reader keeps to the
+// repository: only regular files, never through a link, and within a per-file and a total byte budget.
 const MAX_UNTRACKED_BYTES = 24 * 1024;
+const MAX_UNTRACKED_TOTAL_BYTES = 128 * 1024;
+const MAX_UNTRACKED_ENTRIES = 200;
 const DEFAULT_INLINE_DIFF_MAX_FILES = 2;
 const DEFAULT_INLINE_DIFF_MAX_BYTES = 256 * 1024;
 
@@ -15,6 +19,11 @@ function git(cwd, args, options = {}) {
 
 function gitChecked(cwd, args, options = {}) {
   return runCommandChecked("git", args, { cwd, ...options, shell: false });
+}
+
+// NUL-separated output keeps names literal: no C-style quoting of unusual bytes, no splitting on newlines.
+function splitNul(output) {
+  return output.split("\0").filter(Boolean);
 }
 
 function listUniqueFiles(...groups) {
@@ -120,9 +129,9 @@ export function getCurrentBranch(cwd) {
 }
 
 export function getWorkingTreeState(cwd) {
-  const staged = gitChecked(cwd, ["diff", "--cached", "--name-only"]).stdout.trim().split("\n").filter(Boolean);
-  const unstaged = gitChecked(cwd, ["diff", "--name-only"]).stdout.trim().split("\n").filter(Boolean);
-  const untracked = gitChecked(cwd, ["ls-files", "--others", "--exclude-standard"]).stdout.trim().split("\n").filter(Boolean);
+  const staged = splitNul(gitChecked(cwd, ["diff", "--cached", "--name-only", "-z"]).stdout);
+  const unstaged = splitNul(gitChecked(cwd, ["diff", "--name-only", "-z"]).stdout);
+  const untracked = splitNul(gitChecked(cwd, ["ls-files", "--others", "--exclude-standard", "-z"]).stdout);
 
   return {
     staged,
@@ -194,32 +203,145 @@ function formatSection(title, body) {
   return [`## ${title}`, "", body.trim() ? body.trim() : "(none)", ""].join("\n");
 }
 
-function formatUntrackedFile(cwd, relativePath) {
-  const absolutePath = path.join(cwd, relativePath);
-  let stat;
-  try {
-    stat = fs.statSync(absolutePath);
-  } catch {
-    return `### ${relativePath}\n(skipped: broken symlink or unreadable file)`;
+function isInside(root, candidate) {
+  const relative = path.relative(root, candidate);
+  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+}
+
+function sameFile(a, b) {
+  return a.dev === b.dev && a.ino === b.ino;
+}
+
+/**
+ * Reads one untracked file for the review prompt, or says why it was left out. The checks hold at
+ * open time: the path must be a regular file inside the repository, the open does not follow a
+ * final symlink, and the opened file must be the one that was checked, still inside the repository.
+ * @returns {{ text: string | null, skipped: string | null, bytes: number }}
+ */
+function readUntrackedFile(repoRoot, realRoot, relativePath, remainingBytes) {
+  if (relativePath.endsWith("/")) {
+    return { text: null, skipped: "directory", bytes: 0 };
   }
-  if (stat.isDirectory()) {
-    return `### ${relativePath}\n(skipped: directory)`;
-  }
-  if (stat.size > MAX_UNTRACKED_BYTES) {
-    return `### ${relativePath}\n(skipped: ${stat.size} bytes exceeds ${MAX_UNTRACKED_BYTES} byte limit)`;
+  const absolutePath = path.resolve(repoRoot, relativePath);
+  if (path.isAbsolute(relativePath) || !isInside(repoRoot, absolutePath)) {
+    return { text: null, skipped: "outside the repository", bytes: 0 };
   }
 
-  let buffer;
+  let linkStat;
   try {
-    buffer = fs.readFileSync(absolutePath);
+    linkStat = fs.lstatSync(absolutePath);
   } catch {
-    return `### ${relativePath}\n(skipped: broken symlink or unreadable file)`;
+    return { text: null, skipped: "missing or unreadable", bytes: 0 };
   }
-  if (!isProbablyText(buffer)) {
-    return `### ${relativePath}\n(skipped: binary file)`;
+  if (linkStat.isSymbolicLink()) {
+    return { text: null, skipped: "symbolic link, not followed", bytes: 0 };
+  }
+  if (linkStat.isDirectory()) {
+    return { text: null, skipped: "directory", bytes: 0 };
+  }
+  if (!linkStat.isFile()) {
+    return { text: null, skipped: "not a regular file", bytes: 0 };
+  }
+  if (linkStat.size > MAX_UNTRACKED_BYTES) {
+    return { text: null, skipped: `${linkStat.size} bytes exceeds ${MAX_UNTRACKED_BYTES} byte limit`, bytes: 0 };
+  }
+  if (linkStat.size > remainingBytes) {
+    return { text: null, skipped: `not read: the ${MAX_UNTRACKED_TOTAL_BYTES} byte budget for untracked files is used up`, bytes: 0 };
+  }
+  let realParent;
+  try {
+    realParent = fs.realpathSync(path.dirname(absolutePath));
+  } catch {
+    return { text: null, skipped: "missing or unreadable", bytes: 0 };
+  }
+  if (!isInside(realRoot, realParent)) {
+    return { text: null, skipped: "outside the repository", bytes: 0 };
   }
 
-  return [`### ${relativePath}`, "```", buffer.toString("utf8").trimEnd(), "```"].join("\n");
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+  let fd;
+  try {
+    fd = fs.openSync(absolutePath, flags);
+  } catch {
+    return { text: null, skipped: "changed while being read, not followed", bytes: 0 };
+  }
+  try {
+    const openStat = fs.fstatSync(fd);
+    if (!openStat.isFile() || !sameFile(openStat, linkStat)) {
+      return { text: null, skipped: "changed while being read, not followed", bytes: 0 };
+    }
+    let realPath;
+    try {
+      realPath = fs.realpathSync(absolutePath);
+    } catch {
+      return { text: null, skipped: "changed while being read, not followed", bytes: 0 };
+    }
+    if (!isInside(realRoot, realPath) || !sameFile(fs.statSync(realPath), openStat)) {
+      return { text: null, skipped: "changed while being read, not followed", bytes: 0 };
+    }
+
+    // Read at most one byte past what may be used, however large the file has grown since.
+    const limit = Math.min(MAX_UNTRACKED_BYTES, remainingBytes);
+    const buffer = Buffer.alloc(limit + 1);
+    let length = 0;
+    while (length < buffer.length) {
+      const read = fs.readSync(fd, buffer, length, buffer.length - length, null);
+      if (read === 0) {
+        break;
+      }
+      length += read;
+    }
+    if (length > limit) {
+      return { text: null, skipped: `grew past the ${limit} byte limit while being read`, bytes: 0 };
+    }
+    const content = buffer.subarray(0, length);
+    if (!isProbablyText(content)) {
+      return { text: null, skipped: "binary file", bytes: 0 };
+    }
+    return { text: content.toString("utf8").trimEnd(), skipped: null, bytes: length };
+  } catch {
+    return { text: null, skipped: "missing or unreadable", bytes: 0 };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/**
+ * Formats the untracked files section within its byte and entry budgets, naming every file that
+ * was left out and why.
+ */
+function formatUntrackedFiles(repoRoot, untracked) {
+  if (untracked.length === 0) {
+    return "";
+  }
+  let realRoot;
+  try {
+    realRoot = fs.realpathSync(repoRoot);
+  } catch {
+    realRoot = path.resolve(repoRoot);
+  }
+  let remainingBytes = MAX_UNTRACKED_TOTAL_BYTES;
+  let included = 0;
+  const entries = [];
+  for (const relativePath of untracked.slice(0, MAX_UNTRACKED_ENTRIES)) {
+    const result = readUntrackedFile(repoRoot, realRoot, relativePath, remainingBytes);
+    if (result.text === null) {
+      entries.push(`### ${relativePath}\n(skipped: ${result.skipped})`);
+      continue;
+    }
+    remainingBytes -= result.bytes;
+    included += 1;
+    entries.push([`### ${relativePath}`, "```", result.text, "```"].join("\n"));
+  }
+  const unlisted = untracked.length - Math.min(untracked.length, MAX_UNTRACKED_ENTRIES);
+  const summary = [
+    `Included the content of ${included} of ${untracked.length} untracked file(s), ${MAX_UNTRACKED_TOTAL_BYTES - remainingBytes} bytes.`,
+    "Files marked skipped were not read: links are not followed, only regular files inside the repository are read, and the reads are capped. Inspect any skipped file yourself if it matters."
+  ];
+  if (unlisted > 0) {
+    summary.push(`${unlisted} more untracked file(s) are not listed here (limit ${MAX_UNTRACKED_ENTRIES}); see Git Status.`);
+  }
+  return [summary.join("\n"), ...entries].join("\n\n");
 }
 
 function collectWorkingTreeContext(cwd, state, options = {}) {
@@ -231,7 +353,7 @@ function collectWorkingTreeContext(cwd, state, options = {}) {
   if (includeDiff) {
     const stagedDiff = gitChecked(cwd, ["diff", "--cached", "--binary", "--no-ext-diff", "--submodule=diff"]).stdout;
     const unstagedDiff = gitChecked(cwd, ["diff", "--binary", "--no-ext-diff", "--submodule=diff"]).stdout;
-    const untrackedBody = state.untracked.map((file) => formatUntrackedFile(cwd, file)).join("\n\n");
+    const untrackedBody = formatUntrackedFiles(cwd, state.untracked);
     parts = [
       formatSection("Git Status", status),
       formatSection("Staged Diff", stagedDiff),
@@ -241,7 +363,7 @@ function collectWorkingTreeContext(cwd, state, options = {}) {
   } else {
     const stagedStat = gitChecked(cwd, ["diff", "--shortstat", "--cached"]).stdout.trim();
     const unstagedStat = gitChecked(cwd, ["diff", "--shortstat"]).stdout.trim();
-    const untrackedBody = state.untracked.map((file) => formatUntrackedFile(cwd, file)).join("\n\n");
+    const untrackedBody = formatUntrackedFiles(cwd, state.untracked);
     parts = [
       formatSection("Git Status", status),
       formatSection("Staged Diff Stat", stagedStat),
