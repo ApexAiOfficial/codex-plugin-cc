@@ -207,7 +207,13 @@ function formatSection(title, body) {
 
 function isInside(root, candidate) {
   const relative = path.relative(root, candidate);
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+  return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
+}
+
+// Names are literal (NUL-separated), so one with control characters is shown quoted and cannot
+// break the prompt's layout, for example by starting a new heading.
+function displayName(name) {
+  return /[\u0000-\u001f\u007f]/.test(name) ? JSON.stringify(name) : name;
 }
 
 function sameFile(a, b) {
@@ -328,12 +334,12 @@ function formatUntrackedFiles(repoRoot, untracked) {
   for (const relativePath of untracked.slice(0, MAX_UNTRACKED_ENTRIES)) {
     const result = readUntrackedFile(repoRoot, realRoot, relativePath, remainingBytes);
     if (result.text === null) {
-      entries.push(`### ${relativePath}\n(skipped: ${result.skipped})`);
+      entries.push(`### ${displayName(relativePath)}\n(skipped: ${result.skipped})`);
       continue;
     }
     remainingBytes -= result.bytes;
     included += 1;
-    entries.push([`### ${relativePath}`, "```", result.text, "```"].join("\n"));
+    entries.push([`### ${displayName(relativePath)}`, "```", result.text, "```"].join("\n"));
   }
   const unlisted = untracked.length - Math.min(untracked.length, MAX_UNTRACKED_ENTRIES);
   const summary = [
@@ -370,7 +376,7 @@ function collectWorkingTreeContext(cwd, state, options = {}) {
       formatSection("Git Status", status),
       formatSection("Staged Diff Stat", stagedStat),
       formatSection("Unstaged Diff Stat", unstagedStat),
-      formatSection("Changed Files", changedFiles.join("\n")),
+      formatSection("Changed Files", changedFiles.map(displayName).join("\n")),
       formatSection("Untracked Files", untrackedBody)
     ];
   }

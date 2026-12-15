@@ -339,6 +339,21 @@ test("untracked files with quoted or unusual names are read by their real name",
   const context = collectReviewContext(cwd, resolveReviewTarget(cwd, { scope: "working-tree" }));
 
   assert.match(context.content, /### café ✓\.txt\n```\nUNICODE_NAME_MARKER\n```/);
-  assert.match(context.content, /### new\nline\.txt\n```\nNEWLINE_NAME_MARKER\n```/);
+  // A name with a newline is shown quoted, so it cannot start a heading of its own.
+  assert.match(context.content, /### "new\\nline\.txt"\n```\nNEWLINE_NAME_MARKER\n```/);
+  assert.doesNotMatch(context.content, /^line\.txt$/m);
   assert.doesNotMatch(context.content, /skipped: missing or unreadable/);
+});
+
+test("untracked names that only start with two dots are inside the repository", () => {
+  const { cwd } = makeRepoWithOutsideSentinel();
+  fs.writeFileSync(path.join(cwd, "..env"), "DOT_DOT_NAME_MARKER\n");
+  fs.mkdirSync(path.join(cwd, "..cache"));
+  fs.writeFileSync(path.join(cwd, "..cache", "data.txt"), "DOT_DOT_DIR_MARKER\n");
+
+  const context = collectReviewContext(cwd, resolveReviewTarget(cwd, { scope: "working-tree" }));
+
+  assert.match(context.content, /### \.\.env\n```\nDOT_DOT_NAME_MARKER\n```/);
+  assert.match(context.content, /### \.\.cache\/data\.txt\n```\nDOT_DOT_DIR_MARKER\n```/);
+  assert.doesNotMatch(context.content, /outside the repository/);
 });
