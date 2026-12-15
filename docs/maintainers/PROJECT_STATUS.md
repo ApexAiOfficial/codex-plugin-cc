@@ -81,7 +81,7 @@ The ordered plan is in `docs/maintainers/CHECKPOINT_HANDOFF.md` ("Next-work orde
 ## Key design decisions
 
 - **Evolve, don't rewrite.** Transport and protocol code stays close to upstream, and orchestration lives in new modules.
-- **Mark every changed upstream file.** The first change to an upstream file adds the one-line notice from `tests/notices.test.mjs` (after the shebang, if any) and lists the file in both `NOTICE` files (Apache-2.0 §4(b)). Files that cannot hold a comment are only listed. That test fails when a listed code file lacks the notice or the two lists disagree.
+- **Mark every changed upstream file.** The first change to an upstream file adds the one-line notice from `tests/notices.test.mjs` (after the shebang, if any) and lists the file in both `NOTICE` files (Apache-2.0 §4(b)). JSON and Markdown files are only listed, not marked in the file. That test fails when a listed code file lacks the notice, a file carries the notice without being listed, or the two lists disagree. It does not notice a newly changed upstream file that is missing from both lists: check `git diff --name-only --diff-filter=M db52e28` against the lists before a release.
 - **One workspace lock** for index, job, and ticket mutation. Critical sections are tiny, so a single lock is simpler to reason about than finer-grained locks and has no measurable contention.
 - **Tickets over "resume latest".** Resume by explicit identity; "latest" is unsafe once two jobs exist.
 - **Controller owns git.** The Codex sandbox's `.git` is read-only (measured), so Codex cannot stage or commit anyway; integration and cleanup are deterministic code.

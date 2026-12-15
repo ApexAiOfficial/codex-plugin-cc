@@ -38,6 +38,17 @@ This audit checks open issues and PRs on [openai/codex-plugin-cc](https://github
 | #638 (GPT-5.6 models, efforts, prompting) | **Solved differently.** Nothing is hardcoded. On Codex 0.156.1, `model/list` reports the models (currently gpt-6-astra/sol/luna, gpt-5.6-*, gpt-5.5) and each model's efforts, up to `ultra`. `preflight` shows them, and ticket `--model`/`--effort` are validated against them before a turn runs. The stock `task` path is unchanged. |
 | #586 (sharded parallel review) | **Not adopted.** Its workarounds (staggered launches, supervision) exist because of the substrate defects fixed above; tickets cover parallel review generically. |
 
+## Fixed in 1.1.3
+
+Checked first in the code at `93c2bbc` from an independent second-opinion audit of the fork's 1.1.0 code; each test failed on that code.
+
+| Upstream | Defect | Disposition | Evidence and fork change | Commit |
+| --- | --- | --- | --- | --- |
+| #828 | Adversarial review's host-side read of untracked files followed symlinks, so an untracked link put an outside file's text into the prompt | **Fixed** | Reproduced: an untracked link to an outside sentinel file put the sentinel in the prompt. Untracked names are read NUL-separated. Each file must pass `lstat` as a regular file whose parent resolves inside the repository, is opened with `O_NOFOLLOW` and `O_NONBLOCK`, must be the same file by `fstat`, and its resolved path must still be inside the repository. Tests: outside file and directory links, a file and a parent directory swapped for links after the check, a file swapped for a FIFO, names git quotes. Windows (no `O_NOFOLLOW`) relies on the identity and containment checks and is untested. | `e7e28cd` |
+| #69, #405 | Untracked content was inlined with no total limit, even in lightweight mode | **Fixed** | 24 KiB a file, 128 KiB in all, at most 200 files listed, and a summary of what was included and what was left out. Test: 300 untracked files in full and lightweight mode. Status and changed-file lists are still unbounded. | `e7e28cd` |
+| #744 | `runCommand` passed `maxBuffer: undefined`, which removes Node's limit | **Fixed** | A documented 64 MiB default, caller limits kept, overflow named. Tests: 2 MiB captured by default, a 64 KiB limit reported as ENOBUFS. | `e7e28cd` |
+| #864 | `/codex:setup` and `/codex:rescue` were model-invocable with `Bash(node:*)` and `Bash(npm:*)` grants | **Fixed** | Both are user-invoked; setup's npm grant is the exact install command. Test: every command is user-invoked and none grants an npm wildcard. The node grant was not narrowed to the companion script, because the docs don't say that `${CLAUDE_PLUGIN_ROOT}` is expanded in command frontmatter. Real host enforcement is untested. | `e67546a` |
+
 ## Fixed in 1.1.2
 
 | Upstream | Defect | Disposition | Evidence and fork change | Commit |

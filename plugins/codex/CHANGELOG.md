@@ -1,8 +1,16 @@
 # Changelog
 
-## Unreleased
+## 1.1.3 (2026-12-15): review context stays inside the repository; user-only setup and rescue; change notices
 
-- Licence: every upstream file this fork has modified now says so (Apache-2.0 §4(b)). The 19 modified scripts, libraries and tests open with a one-line comment, and both `NOTICE` files list every modified upstream file, including the manifests, package files, README and build config that cannot hold a comment. `tests/notices.test.mjs` keeps the lists and the comments in step.
+- **Security fix:** adversarial review no longer reads files outside the repository. It reads untracked files on the host, before Codex's sandbox applies, and followed symlinks, so an untracked link to an outside file put that file's text into the review prompt (upstream #828). The review now reads only regular files whose real location is inside the repository. It does not follow a link, and it checks at open time that the opened file is the one it checked. Everything it leaves out is named with the reason.
+- Fix: untracked file content is capped at 24 KiB a file and 128 KiB in all, and at most 200 untracked files are listed, in full and in lightweight reviews (upstream #69, #405). Names git would quote (non-ASCII, newlines) are read by their real name.
+- Fix: captured command output has a documented 64 MiB limit. `maxBuffer: undefined` had removed Node's limit altogether, and a smaller limit chosen by the caller still applies. An overflow names the command and the limit (upstream #744).
+- **Permissions:** `/codex:setup` and `/codex:rescue` run only when you type them, like the other commands, so their grants no longer apply to runs Claude starts by itself. Setup's npm grant is now exactly `npm install -g @openai/codex` instead of any npm command (upstream #864). Claude can still use the `codex:codex-rescue` subagent, which goes through your normal permission rules.
+- Licence (Apache-2.0 §4(b)):
+  - The 21 modified upstream code files (`.mjs` scripts, libraries and tests, and one `.d.ts`) open with a one-line comment saying ApexAiOfficial modified them.
+  - Nine other modified upstream files carry no comment of their own: five JSON files (the marketplace and plugin manifests, `package.json`, `package-lock.json`, `tsconfig.app-server.json`) and four Markdown files (`README.md`, this changelog, and the `setup` and `rescue` commands). Both `NOTICE` files list every modified upstream file, checked against upstream `db52e28` for this release.
+  - `tests/notices.test.mjs` checks that every listed code file has the comment, that every file with the comment is listed, and that the two lists agree. It does not catch a newly changed upstream file that is missing from both lists.
+  - 1.1.2 and earlier tags do not have the per-file comments.
 
 ## 1.1.2 (2026-12-14): marketplace renamed to `codex-plugin-cc`; SessionStart env file fix
 

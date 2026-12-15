@@ -55,7 +55,7 @@ Releases up to 1.1.1 used upstream's marketplace name, so those installs are `co
 
    ```bash
    claude plugin disable codex@openai-codex
-   claude plugin marketplace add ApexAiOfficial/codex-plugin-cc#v1.1.2
+   claude plugin marketplace add ApexAiOfficial/codex-plugin-cc#v1.1.3
    claude plugin install codex@codex-plugin-cc
    ```
 

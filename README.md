@@ -55,10 +55,10 @@ To try the fork without replacing an installed upstream plugin, run `claude --pl
 Add the marketplace in Claude Code, pinned to a release:
 
 ```bash
-/plugin marketplace add ApexAiOfficial/codex-plugin-cc#v1.1.2
+/plugin marketplace add ApexAiOfficial/codex-plugin-cc#v1.1.3
 ```
 
-Without `#v1.1.2` the marketplace follows the repository's default branch, which carries unreleased changes.
+Without `#v1.1.3` the marketplace follows the repository's default branch, which carries unreleased changes.
 
 If upstream's plugin (`codex@openai-codex`) is installed, read [Moving from upstream](#moving-from-upstream) first.
 

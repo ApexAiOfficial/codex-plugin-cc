@@ -16,9 +16,11 @@ This product includes software developed by OpenAI (openai/codex-plugin-cc,
 Apache License 2.0). Modifications copyright 2026 ApexAiOfficial. The
 marketplace and plugin manifests name ApexAiOfficial as the maintainer of this
 fork; it is not an OpenAI product and is not endorsed by OpenAI.
-ApexAiOfficial has modified the upstream files listed below. Each one that can
-hold a comment opens with a comment saying so, and plugins/codex/CHANGELOG.md
-describes the changes. Files this fork added are not listed.
+ApexAiOfficial has modified the upstream files listed below, and
+plugins/codex/CHANGELOG.md describes the changes. The modified code files
+(.mjs and .ts) open with a comment saying so. The JSON and Markdown files in
+the list carry no such comment; this list is their notice. Files this fork
+added are not listed.
 
 Modified upstream files (paths from the repository root):
   .claude-plugin/marketplace.json
@@ -27,6 +29,8 @@ Modified upstream files (paths from the repository root):
   package.json
   plugins/codex/.claude-plugin/plugin.json
   plugins/codex/CHANGELOG.md
+  plugins/codex/commands/rescue.md
+  plugins/codex/commands/setup.md
   plugins/codex/scripts/app-server-broker.mjs
   plugins/codex/scripts/codex-companion.mjs
   plugins/codex/scripts/lib/app-server-protocol.d.ts
@@ -34,6 +38,7 @@ Modified upstream files (paths from the repository root):
   plugins/codex/scripts/lib/args.mjs
   plugins/codex/scripts/lib/broker-lifecycle.mjs
   plugins/codex/scripts/lib/codex.mjs
+  plugins/codex/scripts/lib/git.mjs
   plugins/codex/scripts/lib/job-control.mjs
   plugins/codex/scripts/lib/process.mjs
   plugins/codex/scripts/lib/render.mjs
@@ -43,6 +48,7 @@ Modified upstream files (paths from the repository root):
   plugins/codex/scripts/stop-review-gate-hook.mjs
   tests/commands.test.mjs
   tests/fake-codex-fixture.mjs
+  tests/git.test.mjs
   tests/helpers.mjs
   tests/process.test.mjs
   tests/runtime.test.mjs
