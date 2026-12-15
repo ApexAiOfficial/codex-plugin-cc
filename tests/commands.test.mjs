@@ -234,3 +234,17 @@ test("setup command can offer Codex install and still points users to codex logi
   assert.match(readme, /\/codex:setup --enable-review-gate/);
   assert.match(readme, /\/codex:setup --disable-review-gate/);
 });
+
+// Upstream #864: a command Claude can invoke on its own carries its allowed-tools grants into runs
+// nobody typed. Every command is user-invoked, and setup's npm grant is the one install it offers.
+test("every command is user-invoked and setup grants npm only for the Codex install (upstream #864)", () => {
+  const commandsDir = path.join(PLUGIN_ROOT, "commands");
+  for (const name of fs.readdirSync(commandsDir).filter((file) => file.endsWith(".md"))) {
+    const source = fs.readFileSync(path.join(commandsDir, name), "utf8");
+    const frontmatter = source.split("---")[1] ?? "";
+    assert.match(frontmatter, /^disable-model-invocation:\s*true$/m, `${name} is user-invoked`);
+    assert.doesNotMatch(frontmatter, /Bash\(npm:\*\)/, `${name} grants no npm wildcard`);
+  }
+  const setup = read("commands/setup.md");
+  assert.match(setup, /^allowed-tools: Bash\(node:\*\), Bash\(npm install -g @openai\/codex\), AskUserQuestion$/m);
+});

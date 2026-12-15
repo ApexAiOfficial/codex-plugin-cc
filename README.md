@@ -189,6 +189,8 @@ Use it when you want Codex to:
 
 It supports `--background`, `--wait`, `--resume`, and `--fresh`. If you omit `--resume` and `--fresh`, the plugin can offer to continue the latest rescue thread for this repo.
 
+Like every `/codex:*` command, `/codex:rescue` runs only when you type it: Claude does not invoke `/codex:rescue` or `/codex:setup` by itself, so their command permissions apply only to runs you started. Claude can still hand work to the `codex:codex-rescue` subagent, whose commands go through your normal permission rules.
+
 Examples:
 
 ```bash
