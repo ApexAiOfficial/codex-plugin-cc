@@ -58,7 +58,7 @@ Add the marketplace in Claude Code, pinned to a release:
 /plugin marketplace add ApexAiOfficial/codex-plugin-cc#v1.1.3
 ```
 
-Without `#v1.1.3` the marketplace follows the repository's default branch, which carries unreleased changes.
+Without `#v1.1.3` the marketplace follows the repository's default branch, which carries unreleased changes. To change releases later, or go back, see [Upgrade or roll back](#upgrade-or-roll-back).
 
 If upstream's plugin (`codex@openai-codex`) is installed, read [Moving from upstream](#moving-from-upstream) first.
 
@@ -119,6 +119,20 @@ Upstream's plugin and the fork are both named `codex` and define the same `/code
 4. When you no longer need upstream's job history, uninstall it (`/plugin uninstall codex@openai-codex`) and remove its marketplace (`/plugin marketplace remove openai-codex`).
 
 The new install is for your user unless you choose another scope, even if upstream was installed for a project.
+
+### Upgrade or roll back
+
+A pinned install stays on its tag: `/plugin marketplace update codex-plugin-cc` fetches the same tag again and does not move it. The pin is recorded in `~/.claude/settings.json` under `extraKnownMarketplaces` → `codex-plugin-cc` → `source` → `ref`, and Claude Code refuses to add the marketplace at another tag while that entry names the old one. To move to another release, newer or older, run these in a terminal (they keep the plugin's data directory):
+
+1. Let running Codex jobs finish (`/codex:status`).
+2. In `~/.claude/settings.json`, change that `"ref"` to the tag you want, for example `"v1.1.3"` to roll back to the previous release.
+3. Re-add the marketplace at that tag: `claude plugin marketplace add ApexAiOfficial/codex-plugin-cc#v1.1.3`
+4. Switch the plugin to it: `claude plugin update codex@codex-plugin-cc` (it also goes back to an older version).
+5. Restart Claude Code. Running sessions keep the version they loaded until then.
+
+Never uninstall the plugin or remove the marketplace to change versions: both delete `~/.claude/plugins/data/codex-codex-plugin-cc`, with every job, result and ticket in it. These steps were checked with Claude Code 2.1.332 in a user-scope install, from 1.1.2 to 1.1.3 and back.
+
+**Back to upstream.** If you kept upstream's plugin disabled, disable the fork and enable upstream: `/plugin disable codex@codex-plugin-cc`, `/plugin enable codex@openai-codex`, then `/reload-plugins`. If you uninstalled upstream, add its marketplace and install it again (`/plugin marketplace add openai/codex-plugin-cc`, `/plugin install codex@openai-codex`); its earlier job history is gone unless you uninstalled it with `--keep-data`. The fork's data stays in its own directory while the fork is disabled.
 
 **Earlier fork installs.** Releases up to 1.1.1 used upstream's marketplace name, so a fork install from before 1.1.2 is `codex@openai-codex` and its tickets live in upstream's data directory. To keep its tickets and ticket worktrees, follow [Move an install from `openai-codex` to `codex-plugin-cc`](./docs/maintainers/RUNBOOK.md#move-an-install-from-openai-codex-to-codex-plugin-cc) before you uninstall it.
 
