@@ -343,6 +343,112 @@ export async function stopRecordedProcessTree(pid, marker, options = {}) {
   return { stopped: false, reason: "still-running" };
 }
 
+/**
+ * Every live descendant of `pid` (its children, their children, and so on), each with a start
+ * marker so it can be signalled later without hitting a recycled pid. Descendants without a marker
+ * are left out (fail closed). Unix only: on Windows `taskkill /T` already stops a whole tree, so
+ * the list is empty there. Best effort: a process table that cannot be read gives an empty list.
+ */
+export function listDescendantProcesses(pid, options = {}) {
+  const platform = options.platform ?? process.platform;
+  if (!Number.isInteger(pid) || pid <= 0 || platform === "win32") {
+    return [];
+  }
+  const table = readProcessTable(platform);
+  const children = new Map();
+  for (const entry of table) {
+    if (!children.has(entry.ppid)) {
+      children.set(entry.ppid, []);
+    }
+    children.get(entry.ppid).push(entry);
+  }
+  const found = [];
+  const seen = new Set([pid]);
+  const queue = [pid];
+  while (queue.length > 0) {
+    for (const entry of children.get(queue.shift()) ?? []) {
+      if (seen.has(entry.pid)) {
+        continue;
+      }
+      seen.add(entry.pid);
+      queue.push(entry.pid);
+      const marker = entry.marker ?? getProcessStartMarker(entry.pid, { platform });
+      if (marker) {
+        found.push({ pid: entry.pid, marker });
+      }
+    }
+  }
+  return found;
+}
+
+function readProcessTable(platform) {
+  if (platform === "linux") {
+    let names;
+    try {
+      names = fs.readdirSync("/proc");
+    } catch {
+      return [];
+    }
+    const table = [];
+    for (const name of names) {
+      if (!/^\d+$/.test(name)) {
+        continue;
+      }
+      try {
+        const stat = fs.readFileSync(`/proc/${name}/stat`, "utf8");
+        // Fields after the parenthesized command name: state, ppid, ...; starttime is the 20th.
+        const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+        table.push({ pid: Number(name), ppid: Number(fields[1]), marker: fields[19] ? `linux:${fields[19]}` : null });
+      } catch {
+        // Exited while the table was read.
+      }
+    }
+    return table;
+  }
+  const result = runCommand("ps", ["-A", "-o", "pid=,ppid="], { shell: false });
+  if (result.status !== 0) {
+    return [];
+  }
+  return result.stdout
+    .split("\n")
+    .map((line) => line.trim().split(/\s+/).map(Number))
+    .filter(([pid, ppid]) => Number.isInteger(pid) && pid > 0 && Number.isInteger(ppid))
+    .map(([pid, ppid]) => ({ pid, ppid, marker: null }));
+}
+
+/**
+ * Stop processes listed by listDescendantProcesses: SIGTERM to each one still verified to be the
+ * listed incarnation, then SIGKILL to any of those still running after `graceMs`. Bounded and best
+ * effort; a process whose identity cannot be verified any more is never signalled.
+ */
+export async function stopListedProcesses(listed, options = {}) {
+  const killImpl = options.killImpl ?? process.kill.bind(process);
+  const signalVerified = (signal) => {
+    let sent = 0;
+    for (const { pid, marker } of listed) {
+      if (!isSameProcess(pid, marker, options)) {
+        continue;
+      }
+      try {
+        killImpl(pid, signal);
+        sent += 1;
+      } catch {
+        // Already gone, or not ours to signal.
+      }
+    }
+    return sent;
+  };
+  const terminated = signalVerified("SIGTERM");
+  if (terminated === 0) {
+    return { terminated: 0, killed: 0 };
+  }
+  const deadline = Date.now() + (options.graceMs ?? STOP_KILL_WAIT_MS);
+  while (Date.now() < deadline && listed.some(({ pid, marker }) => isSameProcess(pid, marker, options))) {
+    await sleep(STOP_POLL_MS);
+  }
+  return { terminated, killed: signalVerified("SIGKILL") };
+}
+
 function hasExited(child) {
   return child.exitCode !== null || child.signalCode !== null;
 }

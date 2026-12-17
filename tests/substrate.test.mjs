@@ -439,6 +439,20 @@ test("closing an app-server that ignores SIGTERM finishes within a bounded time"
     await waitFor(() => !isProcessAlive(appServerPid), { timeoutMs: 3000 });
   }));
 
+// Regression (#543): closing an app-server signalled only the app-server itself, so the processes
+// it had started (stdio MCP servers, the native binary behind the npm wrapper) kept running.
+test("closing an app-server also stops the processes it started, including ones that ignore SIGTERM", { skip: process.platform === "win32" }, (t) =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "mcp-tree" }, async () => {
+    const before = fake.entries().length;
+    const client = await CodexAppServerClient.connect(repo(), { disableBroker: true });
+    const tree = await waitFor(() => fake.entries().slice(before).find((entry) => entry.event === "mcp-tree"), { timeoutMs: 5000 });
+    killAfter(t, () => [tree.child, tree.grandchild]);
+    assert.equal(isProcessAlive(tree.child), true);
+    assert.equal(isProcessAlive(tree.grandchild), true);
+    await client.close();
+    await waitFor(() => !isProcessAlive(tree.child) && !isProcessAlive(tree.grandchild), { timeoutMs: 3000 });
+  }));
+
 test("a broker whose app-server ignores SIGTERM still exits after a shutdown request", () =>
   withEnv({ FAKE_SUBSTRATE_MODE: "ignore-term" }, async () => {
     const dir = repo();

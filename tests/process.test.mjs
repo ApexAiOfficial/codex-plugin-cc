@@ -5,7 +5,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 
-import { getProcessStartMarker, isProcessAlive, stopRecordedProcessTree, terminateProcessTree } from "../plugins/codex/scripts/lib/process.mjs";
+import {
+  getProcessStartMarker,
+  isProcessAlive,
+  listDescendantProcesses,
+  stopListedProcesses,
+  stopRecordedProcessTree,
+  terminateProcessTree
+} from "../plugins/codex/scripts/lib/process.mjs";
 
 test("terminateProcessTree uses taskkill on Windows", () => {
   let captured = null;
@@ -135,6 +142,64 @@ test("stopRecordedProcessTree reports a process it may not signal as not stopped
   const unknown = await stopRecordedProcessTree(process.pid, null, { graceMs: 100 });
   assert.equal(unknown.stopped, false, "identity unknown: nothing is signalled and nothing is claimed");
   assert.equal(isProcessAlive(process.pid), true);
+});
+
+// Upstream #543: the app-server's own children outlive it unless they are listed while it runs.
+test("listDescendantProcesses finds children and grandchildren, each with a start marker", { skip: process.platform === "win32" }, async (t) => {
+  const { leader, childPid } = await spawnStubbornTree();
+  t.after(() => {
+    for (const pid of [-leader.pid, childPid]) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // Already gone.
+      }
+    }
+  });
+  const mine = listDescendantProcesses(process.pid);
+  const leaderEntry = mine.find((entry) => entry.pid === leader.pid);
+  const childEntry = mine.find((entry) => entry.pid === childPid);
+  assert.ok(leaderEntry, "a child of this process is listed");
+  assert.ok(childEntry, "and its own child too");
+  assert.equal(childEntry.marker, getProcessStartMarker(childPid));
+  assert.deepEqual(listDescendantProcesses(leader.pid).map((entry) => entry.pid), [childPid]);
+  assert.deepEqual(listDescendantProcesses(leader.pid, { platform: "win32" }), [], "Windows relies on taskkill /T");
+  assert.deepEqual(listDescendantProcesses(0), []);
+});
+
+test("stopListedProcesses escalates to SIGKILL and never signals a different incarnation", { skip: process.platform === "win32" }, async (t) => {
+  // Ready only once its SIGTERM handler is installed, so the SIGTERM below is really ignored.
+  const stubborn = spawn(process.execPath, ["-e", "process.on('SIGTERM', () => {}); process.stdout.write('ready\\n'); setInterval(() => {}, 1000)"], {
+    stdio: ["ignore", "pipe", "ignore"]
+  });
+  t.after(() => {
+    try {
+      process.kill(stubborn.pid, "SIGKILL");
+    } catch {
+      // Already gone.
+    }
+  });
+  await new Promise((resolve) => stubborn.stdout.once("data", resolve));
+  const signals = [];
+  const killImpl = (pid, signal) => {
+    signals.push([pid, signal]);
+    process.kill(pid, signal);
+  };
+  const listed = [
+    { pid: stubborn.pid, marker: getProcessStartMarker(stubborn.pid) },
+    // A recycled pid: alive, but not the process that was listed.
+    { pid: process.pid, marker: "not-this-incarnation" }
+  ];
+  const outcome = await stopListedProcesses(listed, { graceMs: 300, killImpl });
+  assert.deepEqual(outcome, { terminated: 1, killed: 1 });
+  assert.deepEqual(signals, [
+    [stubborn.pid, "SIGTERM"],
+    [stubborn.pid, "SIGKILL"]
+  ]);
+  if (stubborn.exitCode === null && stubborn.signalCode === null) {
+    await new Promise((resolve) => stubborn.once("exit", resolve));
+  }
+  assert.equal(stubborn.signalCode, "SIGKILL");
 });
 
 // Upstream #744: an explicit `maxBuffer: undefined` removes Node's 1 MiB default and leaves no limit,

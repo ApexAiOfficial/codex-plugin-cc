@@ -17,7 +17,7 @@ import readline from "node:readline";
 import { parseBrokerEndpoint } from "./broker-endpoint.mjs";
 import { ensureBrokerSession, loadBrokerSession } from "./broker-lifecycle.mjs";
 import { createCapacityObserver } from "./capacity.mjs";
-import { terminateProcessTree } from "./process.mjs";
+import { listDescendantProcesses, stopListedProcesses, terminateProcessTree } from "./process.mjs";
 
 const PLUGIN_MANIFEST_URL = new URL("../../.claude-plugin/plugin.json", import.meta.url);
 const PLUGIN_MANIFEST = JSON.parse(fs.readFileSync(PLUGIN_MANIFEST_URL, "utf8"));
@@ -38,10 +38,12 @@ export function resolveCodexBinary(env = process.env) {
 const DEFAULT_RPC_TIMEOUT_MS = 120000;
 const COMMAND_EXEC_GRACE_MS = 60000;
 // Closing a spawned app-server: stdin EOF, then SIGTERM, then SIGKILL; never waiting longer than the
-// deadline in all, so a wedged app-server cannot keep the broker or a worker from exiting.
+// deadline in all, so a wedged app-server cannot keep the broker or a worker from exiting. Its own
+// processes that outlive it then get SIGTERM and, after a short grace, SIGKILL.
 const CLOSE_TERM_MS = 50;
 const CLOSE_KILL_MS = 2000;
 const CLOSE_DEADLINE_MS = 4000;
+const CLOSE_DESCENDANT_GRACE_MS = 1000;
 
 /** Wall-clock budget for one request; 0 disables. command/exec runs to completion before replying. */
 export function resolveRpcTimeoutMs(method, params, override) {
@@ -326,11 +328,30 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
 
     const proc = this.proc;
     const running = () => Boolean(proc) && proc.exitCode === null && proc.signalCode === null;
+    // The app-server's own children (stdio MCP servers; the native binary behind the npm `codex`
+    // wrapper) are not stopped by signalling the app-server alone, and once it is gone they are
+    // reparented and can no longer be found. So they are listed while it still runs, and any
+    // that outlive it are stopped below (upstream #543). Windows uses taskkill /T instead.
+    const descendants = new Map();
+    const listDescendants = () => {
+      if (running()) {
+        for (const entry of listDescendantProcesses(proc.pid)) {
+          descendants.set(`${entry.pid}:${entry.marker}`, entry);
+        }
+      }
+    };
+    const signalAppServer = (signal) => {
+      if (running()) {
+        listDescendants();
+        this.signalAppServer(signal);
+      }
+    };
     const timers = [];
     if (running()) {
+      listDescendants();
       proc.stdin.end();
-      timers.push(setTimeout(() => running() && this.signalAppServer("SIGTERM"), CLOSE_TERM_MS));
-      timers.push(setTimeout(() => running() && this.signalAppServer("SIGKILL"), CLOSE_KILL_MS));
+      timers.push(setTimeout(() => signalAppServer("SIGTERM"), CLOSE_TERM_MS));
+      timers.push(setTimeout(() => signalAppServer("SIGKILL"), CLOSE_KILL_MS));
     }
 
     let deadline = null;
@@ -347,6 +368,10 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
     if (!exited) {
       // Give up waiting; anything still pending on this connection fails instead of hanging.
       this.handleExit(createProtocolError(`codex app-server did not exit within ${CLOSE_DEADLINE_MS}ms of being closed.`));
+    }
+    if (descendants.size > 0) {
+      // Bounded: SIGTERM, then SIGKILL after a short grace, and only to verified incarnations.
+      await stopListedProcesses([...descendants.values()], { graceMs: CLOSE_DESCENDANT_GRACE_MS }).catch(() => {});
     }
   }
 

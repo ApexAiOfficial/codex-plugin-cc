@@ -9,6 +9,20 @@ import { writeExecutable } from "./helpers.mjs";
 // brokers alike (the broker inherits the environment). Every request is appended to a log file.
 export function installSubstrateFake(binDir) {
   const logPath = path.join(binDir, "substrate-log.jsonl");
+  // For FAKE_SUBSTRATE_MODE=mcp-tree: a stdio MCP server that ignores stdin EOF and SIGTERM, with a
+  // helper process of its own, so an app-server that is merely signalled leaves both running.
+  const mcpServerPath = path.join(binDir, "fake-mcp-server.js");
+  fs.writeFileSync(
+    mcpServerPath,
+    `const fs = require("node:fs");
+const { spawn } = require("node:child_process");
+process.on("SIGTERM", () => {});
+const helper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+fs.appendFileSync(process.argv[2], JSON.stringify({ pid: process.pid, event: "mcp-tree", child: process.pid, grandchild: helper.pid }) + "\\n");
+setInterval(() => {}, 1000);
+`,
+    "utf8"
+  );
   const source = `#!/usr/bin/env node
 const fs = require("node:fs");
 const readline = require("node:readline");
@@ -35,6 +49,9 @@ if (MODE === "ignore-term") {
   // An app-server that neither exits on stdin EOF nor on SIGTERM (a wedged process).
   process.on("SIGTERM", () => log({ event: "sigterm-ignored" }));
   setInterval(() => {}, 1000);
+}
+if (MODE === "mcp-tree") {
+  require("node:child_process").spawn(process.execPath, [${JSON.stringify(mcpServerPath)}, LOG], { stdio: ["pipe", "ignore", "ignore"] });
 }
 
 readline.createInterface({ input: process.stdin }).on("line", (line) => {
