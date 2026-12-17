@@ -10,12 +10,15 @@ import { fileURLToPath } from "node:url";
 import { createBrokerEndpoint, parseBrokerEndpoint } from "./broker-endpoint.mjs";
 import { withFileLockAsync } from "./locking.mjs";
 import { getProcessStartMarker, probeProcessIdentity, stopChildProcessTree } from "./process.mjs";
-import { resolveStateDir } from "./state.mjs";
+import { resolveStateDir, resolveStateRootDir } from "./state.mjs";
+import { SESSION_ID_ENV } from "./tracked-jobs.mjs";
 
 export const PID_FILE_ENV = "CODEX_COMPANION_APP_SERVER_PID_FILE";
 export const LOG_FILE_ENV = "CODEX_COMPANION_APP_SERVER_LOG_FILE";
 const BROKER_STATE_FILE = "broker.json";
 const BROKER_LOCK_FILE = "broker.lock";
+const BROKER_USES_DIR = "broker-uses";
+const SAFE_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 // A healthy broker serving a turn can be slow to accept a probe connection; this is generous on
 // purpose, and a miss only ever means "use a private app-server this time", never "kill it".
 const EXISTING_BROKER_PROBE_MS = 3000;
@@ -115,7 +118,11 @@ export function resolveBrokerStateFile(cwd) {
 }
 
 export function loadBrokerSession(cwd) {
-  const stateFile = resolveBrokerStateFile(cwd);
+  return loadBrokerSessionFile(resolveBrokerStateFile(cwd));
+}
+
+/** A broker record read from its file (see resolveBrokerStateFile), or null. */
+export function loadBrokerSessionFile(stateFile) {
   if (!fs.existsSync(stateFile)) {
     return null;
   }
@@ -138,8 +145,11 @@ export function saveBrokerSession(cwd, session) {
  * a caller never deletes the record of a newer broker that replaced the one it stopped.
  */
 export function clearBrokerSession(cwd, options = {}) {
-  const stateFile = resolveBrokerStateFile(cwd);
-  if (options.endpoint && loadBrokerSession(cwd)?.endpoint !== options.endpoint) {
+  clearBrokerSessionFile(resolveBrokerStateFile(cwd), options);
+}
+
+export function clearBrokerSessionFile(stateFile, options = {}) {
+  if (options.endpoint && loadBrokerSessionFile(stateFile)?.endpoint !== options.endpoint) {
     return;
   }
   // The broker removes its own record when it exits, so the file may vanish concurrently.
@@ -172,10 +182,87 @@ function brokerIdentity(session) {
  */
 export async function ensureBrokerSession(cwd, options = {}) {
   const lockPath = path.join(resolveStateDir(cwd), BROKER_LOCK_FILE);
-  return withFileLockAsync(lockPath, () => acquireBrokerSession(cwd, options), {
+  const session = await withFileLockAsync(lockPath, () => acquireBrokerSession(cwd, options), {
     timeoutMs: options.lockTimeoutMs ?? 10000,
     onTimeout: () => null
   });
+  if (session) {
+    recordBrokerUse(cwd, options.claudeSessionId ?? process.env[SESSION_ID_ENV]);
+  }
+  return session;
+}
+
+function resolveBrokerUsesDir(claudeSessionId) {
+  const id = String(claudeSessionId ?? "");
+  return SAFE_SESSION_ID.test(id) ? path.join(resolveStateRootDir(), BROKER_USES_DIR, id) : null;
+}
+
+/**
+ * Note that a Claude session used this workspace's broker, so the session's SessionEnd finds the
+ * broker even when the session ends in another directory (a worktree, a second repository), or
+ * after the workspace itself was deleted (upstream #543, #380). One empty file per workspace,
+ * named after its state dir, so concurrent commands never race on a shared list. Best effort:
+ * without the note, an idle broker still exits on its own after its idle timeout.
+ */
+export function recordBrokerUse(cwd, claudeSessionId) {
+  const dir = resolveBrokerUsesDir(claudeSessionId);
+  if (!dir) {
+    return;
+  }
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, path.basename(resolveStateDir(cwd))), "", "utf8");
+    // Rewriting an existing note does not touch the directory, and pruning goes by its time.
+    const now = new Date();
+    fs.utimesSync(dir, now, now);
+  } catch {
+    // See above: the idle timeout still applies.
+  }
+}
+
+/** The broker record files of every workspace whose broker this Claude session used. */
+export function listBrokerUseStateFiles(claudeSessionId) {
+  const dir = resolveBrokerUsesDir(claudeSessionId);
+  if (!dir) {
+    return [];
+  }
+  try {
+    return fs.readdirSync(dir).map((name) => path.join(resolveStateRootDir(), name, BROKER_STATE_FILE));
+  } catch {
+    return [];
+  }
+}
+
+export function clearBrokerUses(claudeSessionId) {
+  const dir = resolveBrokerUsesDir(claudeSessionId);
+  try {
+    if (dir) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  } catch {
+    // Left for pruning.
+  }
+}
+
+/** Remove the notes of sessions that ended without a SessionEnd (a crash), once they are old. */
+export function pruneBrokerUses({ olderThanMs = 7 * 24 * 60 * 60 * 1000, now = Date.now() } = {}) {
+  const root = path.join(resolveStateRootDir(), BROKER_USES_DIR);
+  let names;
+  try {
+    names = fs.readdirSync(root);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    const dir = path.join(root, name);
+    try {
+      if (now - fs.statSync(dir).mtimeMs > olderThanMs) {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    } catch {
+      // Removed concurrently.
+    }
+  }
 }
 
 async function acquireBrokerSession(cwd, options) {

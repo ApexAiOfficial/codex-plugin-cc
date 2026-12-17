@@ -39,7 +39,7 @@ export CLAUDE_PLUGIN_DATA="$HOME/.cache/codex-companion-fork"
 
 ## Move an install from `openai-codex` to `codex-plugin-cc`
 
-Releases up to 1.1.1 used upstream's marketplace name, so those installs are `codex@openai-codex` and keep their state in `~/.claude/plugins/data/codex-openai-codex`. From 1.1.2 the marketplace is `codex-plugin-cc` and the state lives in `~/.claude/plugins/data/codex-codex-plugin-cc`. Claude Code does not carry data across, and uninstalling `codex@openai-codex` deletes its directory, with every ticket record and ticket worktree in it. Move the state first. Run these steps in a terminal, one machine at a time. Steps 2–5 and 7 were checked against a throwaway Claude Code config directory (`CLAUDE_CONFIG_DIR`) holding a synthetic ticket worktree; the whole procedure has not yet been run on a real install.
+Releases up to 1.1.1 used upstream's marketplace name, so those installs are `codex@openai-codex` and keep their state in `~/.claude/plugins/data/codex-openai-codex`. From 1.1.2 the marketplace is `codex-plugin-cc` and the state lives in `~/.claude/plugins/data/codex-codex-plugin-cc`. Claude Code does not carry data across, and uninstalling `codex@openai-codex` deletes its directory, with every ticket record and ticket worktree in it. Move the state first. Run these steps in a terminal, one machine at a time. Steps 2–5 and 7 were checked against a throwaway Claude Code config directory (`CLAUDE_CONFIG_DIR`) holding a synthetic ticket worktree. Steps 1–5 were then run on one real Linux install (2026-12-14), and checked afterwards: no job or ticket record still names the old directory, and its four ticket worktrees are registered with their repositories at the new paths. Step 7 has not been run on a real install yet.
 
 1. Let running jobs finish and check the open tickets (`cx tickets --all` in each workspace, or `/codex:status`). Wait until no broker is running: `pgrep -af 'app-server-broker.mjs serve'` prints nothing once the sessions that use them end, or 30 idle minutes after.
 2. Back up the old data directory:
@@ -55,7 +55,7 @@ Releases up to 1.1.1 used upstream's marketplace name, so those installs are `co
 
    ```bash
    claude plugin disable codex@openai-codex
-   claude plugin marketplace add ApexAiOfficial/codex-plugin-cc#v1.1.3
+   claude plugin marketplace add ApexAiOfficial/codex-plugin-cc#v1.1.4
    claude plugin install codex@codex-plugin-cc
    ```
 
@@ -246,4 +246,27 @@ In the session, paste the prompt from `tests/drills/live-check-prompt.md`, wait 
 
 ## Not yet validated here
 
-These are expected to work but have not been exercised end to end: Windows and macOS behavior, account switching mid-ticket, and moving a real install from `openai-codex` to `codex-plugin-cc`.
+These are expected to work but have not been exercised end to end: Windows and macOS behavior, account switching mid-ticket, and step 7 of the move from `openai-codex` to `codex-plugin-cc` on a real install (step 7 deletes the old data directory, so back it up first, as step 2 says).
+
+To check Windows, on a Windows machine with Node 22 or later, Git and the Codex CLI (PowerShell):
+
+1. Run the suite from a clone at the release tag. Expect no failures; the tests that need POSIX links or FIFOs report as skipped.
+
+   ```powershell
+   git clone https://github.com/ApexAiOfficial/codex-plugin-cc; cd codex-plugin-cc; git checkout v1.1.4
+   npm ci; npm test
+   ```
+
+2. Check that review context never reads through a link. In a scratch repository with one commit, make an untracked symbolic link and a hard link to a file outside it (the symbolic link needs Developer Mode or an elevated shell), then print the context:
+
+   ```powershell
+   Set-Content $env:TEMP\outside.txt OUTSIDE_SENTINEL
+   New-Item -ItemType SymbolicLink -Path sym.txt -Target $env:TEMP\outside.txt
+   New-Item -ItemType HardLink -Path hard.txt -Target $env:TEMP\outside.txt
+   node --input-type=module -e "const m = await import('file:///<clone>/plugins/codex/scripts/lib/git.mjs'); console.log(m.collectReviewContext(process.cwd(), m.resolveReviewTarget(process.cwd(), { scope: 'working-tree' })).content)"
+   ```
+
+   Expect `sym.txt` and `hard.txt` marked skipped, and no `OUTSIDE_SENTINEL` in the output.
+
+3. Install the release as the README describes, run `/codex:setup`, then `/codex:review --background`, `/codex:status` and `/codex:result`.
+4. End the session, wait 30 minutes, and check that no broker is left: `Get-CimInstance Win32_Process | Where-Object CommandLine -match 'app-server-broker'` prints nothing.

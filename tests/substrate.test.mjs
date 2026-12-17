@@ -10,7 +10,16 @@ import { initGitRepo, makeTempDir } from "./helpers.mjs";
 import { installSubstrateFake } from "./substrate-fake.mjs";
 import { CodexAppServerClient } from "../plugins/codex/scripts/lib/app-server.mjs";
 import { createBrokerEndpoint } from "../plugins/codex/scripts/lib/broker-endpoint.mjs";
-import { ensureBrokerSession, loadBrokerSession, saveBrokerSession, sendBrokerShutdown } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
+import {
+  clearBrokerUses,
+  ensureBrokerSession,
+  listBrokerUseStateFiles,
+  loadBrokerSession,
+  pruneBrokerUses,
+  recordBrokerUse,
+  saveBrokerSession,
+  sendBrokerShutdown
+} from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
 import { runAppServerTurn } from "../plugins/codex/scripts/lib/codex.mjs";
 import { getProcessStartMarker, isProcessAlive } from "../plugins/codex/scripts/lib/process.mjs";
 import { resolveTicketFile } from "../plugins/codex/scripts/lib/state.mjs";
@@ -325,7 +334,7 @@ test("concurrent callers share one broker instead of racing to create several", 
   }));
 
 /** Run the real SessionEnd hook as another Claude session would. Async, so this process keeps reaping its children. */
-function runSessionEndHook(cwd) {
+function runSessionEndHook(cwd, { sessionId } = {}) {
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [SESSION_HOOK, "SessionEnd"], { cwd, env: process.env, stdio: ["pipe", "pipe", "pipe"] });
     let stderr = "";
@@ -334,7 +343,7 @@ function runSessionEndHook(cwd) {
     });
     child.stdout.resume();
     child.on("exit", (status) => resolve({ status, stderr }));
-    child.stdin.end(JSON.stringify({ hook_event_name: "SessionEnd", cwd }));
+    child.stdin.end(JSON.stringify({ hook_event_name: "SessionEnd", cwd, ...(sessionId ? { session_id: sessionId } : {}) }));
   });
 }
 
@@ -350,6 +359,83 @@ function shutDownBrokerAfter(t, dir) {
 function appServerPids(since) {
   return fake.entries().slice(since).filter((entry) => entry.event === "start").map((entry) => entry.pid);
 }
+
+// Regression (#543, #380): SessionEnd looked up only the broker of the directory the session ended
+// in, so a broker the session had used in another workspace (a worktree, a second repository) kept
+// its app-server running until the idle timeout.
+test("SessionEnd also stops idle brokers this session used in other workspaces, and only those", (t) =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "normal" }, async () => {
+    const home = repo();
+    const worktree = repo();
+    const foreign = repo();
+    shutDownBrokerAfter(t, worktree);
+    shutDownBrokerAfter(t, foreign);
+    // Unique ids: the notes live in the state root that every test run shares.
+    const ending = `session-a-${process.pid}-${Date.now()}`;
+    const other = `session-b-${process.pid}-${Date.now()}`;
+    t.after(() => {
+      clearBrokerUses(ending);
+      clearBrokerUses(other);
+    });
+    const mine = await withEnv({ CODEX_COMPANION_SESSION_ID: ending }, () => ensureBrokerSession(worktree, { env: process.env }));
+    const theirs = await withEnv({ CODEX_COMPANION_SESSION_ID: other }, () => ensureBrokerSession(foreign, { env: process.env }));
+    assert.ok(mine && theirs);
+    assert.equal(listBrokerUseStateFiles(ending).length, 1);
+
+    const ended = await runSessionEndHook(home, { sessionId: ending });
+    assert.equal(ended.status, 0, ended.stderr);
+    await waitFor(() => !isProcessAlive(mine.pid), { timeoutMs: 5000 });
+    assert.equal(loadBrokerSession(worktree), null);
+    assert.deepEqual(listBrokerUseStateFiles(ending), [], "the session's notes are removed");
+    assert.equal(isProcessAlive(theirs.pid), true, "a broker only another session used is left alone");
+    assert.ok(loadBrokerSession(foreign));
+  }));
+
+test("SessionEnd still stops the other brokers when one noted broker record is broken", (t) =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "normal" }, async () => {
+    const home = repo();
+    const good = repo();
+    const broken = repo();
+    shutDownBrokerAfter(t, good);
+    const ending = `session-c-${process.pid}-${Date.now()}`;
+    t.after(() => clearBrokerUses(ending));
+    const session = await withEnv({ CODEX_COMPANION_SESSION_ID: ending }, () => ensureBrokerSession(good, { env: process.env }));
+    assert.ok(session);
+    saveBrokerSession(broken, { endpoint: "not-an-endpoint" });
+    recordBrokerUse(broken, ending);
+
+    const ended = await runSessionEndHook(home, { sessionId: ending });
+    assert.equal(ended.status, 0, ended.stderr);
+    assert.match(ended.stderr, /could not be ended: Unsupported broker endpoint/);
+    await waitFor(() => !isProcessAlive(session.pid), { timeoutMs: 5000 });
+    assert.equal(loadBrokerSession(good), null);
+    assert.deepEqual(listBrokerUseStateFiles(ending), [], "the notes are removed all the same");
+  }));
+
+test("broker-use notes never leave the state directory for an unsafe session id", () => {
+  const dir = repo();
+  for (const unsafe of ["../escape", "a/b", "", ".hidden"]) {
+    recordBrokerUse(dir, unsafe);
+    assert.deepEqual(listBrokerUseStateFiles(unsafe), []);
+  }
+});
+
+test("broker-use notes of a session that never ended are pruned once old, and an active session's are kept", () =>
+  // A state root of its own: pruning removes every session's old notes.
+  withEnv({ CLAUDE_PLUGIN_DATA: makeTempDir() }, () => {
+    const dir = repo();
+    const notes = (id) => path.join(process.env.CLAUDE_PLUGIN_DATA, "state", "broker-uses", id);
+    const weekAgo = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+    recordBrokerUse(dir, "session-stale");
+    recordBrokerUse(dir, "session-active");
+    fs.utimesSync(notes("session-stale"), weekAgo, weekAgo);
+    fs.utimesSync(notes("session-active"), weekAgo, weekAgo);
+    // The active session uses the same workspace again: its note already exists.
+    recordBrokerUse(dir, "session-active");
+    pruneBrokerUses();
+    assert.deepEqual(listBrokerUseStateFiles("session-stale"), [], "an old session's notes are removed");
+    assert.equal(listBrokerUseStateFiles("session-active").length, 1, "a session still in use keeps its notes");
+  }));
 
 // Regression (#540): with two sessions on one workspace, ending one of them must not kill the
 // other's turn. (The ifIdle shutdown landed in 1.1.0; this covers the whole path through the real
@@ -437,6 +523,20 @@ test("closing an app-server that ignores SIGTERM finishes within a bounded time"
     ]).finally(() => clearTimeout(timer));
     assert.ok(Date.now() - started < 8000);
     await waitFor(() => !isProcessAlive(appServerPid), { timeoutMs: 3000 });
+  }));
+
+// Regression (#543): closing an app-server signalled only the app-server itself, so the processes
+// it had started (stdio MCP servers, the native binary behind the npm wrapper) kept running.
+test("closing an app-server also stops the processes it started, including ones that ignore SIGTERM", { skip: process.platform === "win32" }, (t) =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "mcp-tree" }, async () => {
+    const before = fake.entries().length;
+    const client = await CodexAppServerClient.connect(repo(), { disableBroker: true });
+    const tree = await waitFor(() => fake.entries().slice(before).find((entry) => entry.event === "mcp-tree"), { timeoutMs: 5000 });
+    killAfter(t, () => [tree.child, tree.grandchild]);
+    assert.equal(isProcessAlive(tree.child), true);
+    assert.equal(isProcessAlive(tree.grandchild), true);
+    await client.close();
+    await waitFor(() => !isProcessAlive(tree.child) && !isProcessAlive(tree.grandchild), { timeoutMs: 3000 });
   }));
 
 test("a broker whose app-server ignores SIGTERM still exits after a shutdown request", () =>

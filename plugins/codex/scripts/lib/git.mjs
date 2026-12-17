@@ -11,6 +11,10 @@ import { formatCommandFailure, runCommand, runCommandChecked } from "./process.m
 const MAX_UNTRACKED_BYTES = 24 * 1024;
 const MAX_UNTRACKED_TOTAL_BYTES = 128 * 1024;
 const MAX_UNTRACKED_ENTRIES = 200;
+// Lists in the review context (status, changed files, commit log, diff stat) are capped the same way,
+// so a repository with thousands of changed or untracked files cannot flood the prompt.
+const MAX_LIST_LINES = 200;
+const MAX_LIST_BYTES = 32 * 1024;
 const DEFAULT_INLINE_DIFF_MAX_FILES = 2;
 const DEFAULT_INLINE_DIFF_MAX_BYTES = 256 * 1024;
 
@@ -205,6 +209,41 @@ function formatSection(title, body) {
   return [`## ${title}`, "", body.trim() ? body.trim() : "(none)", ""].join("\n");
 }
 
+function splitLines(output) {
+  return output.split("\n").filter((line) => line.trim() !== "");
+}
+
+/**
+ * Keeps a list section within MAX_LIST_LINES lines and MAX_LIST_BYTES bytes. When lines are left
+ * out, the last line says how many and which command shows them all. With keepLast, the final line
+ * (the totals line of `git diff --stat`) is always kept.
+ * @param {string[]} lines
+ * @param {{ command: string, keepLast?: boolean }} options
+ */
+function boundList(lines, { command, keepLast = false }) {
+  const last = keepLast && lines.length > 0 ? [lines[lines.length - 1]] : [];
+  const body = keepLast ? lines.slice(0, -1) : lines;
+  const shown = [];
+  let bytes = last.reduce((total, line) => total + Buffer.byteLength(line, "utf8") + 1, 0);
+  for (const line of body) {
+    const size = Buffer.byteLength(line, "utf8") + 1;
+    if (shown.length >= MAX_LIST_LINES || bytes + size > MAX_LIST_BYTES) {
+      break;
+    }
+    shown.push(line);
+    bytes += size;
+  }
+  const omitted = body.length - shown.length;
+  if (omitted === 0) {
+    return lines.join("\n");
+  }
+  return [
+    ...shown,
+    ...last,
+    `(${omitted} more line(s) not shown; this list is capped at ${MAX_LIST_LINES} lines and ${MAX_LIST_BYTES} bytes. Run \`${command}\` to see all of it.)`
+  ].join("\n");
+}
+
 function isInside(root, candidate) {
   const relative = path.relative(root, candidate);
   return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
@@ -250,6 +289,11 @@ function readUntrackedFile(repoRoot, realRoot, relativePath, remainingBytes) {
   if (!linkStat.isFile()) {
     return { text: null, skipped: "not a regular file", bytes: 0 };
   }
+  // Another name for the same file may be outside the repository, and there is no cheap way to
+  // find it, so a file with more than one hard link is not read.
+  if (linkStat.nlink > 1) {
+    return { text: null, skipped: `hard link (${linkStat.nlink} names for one file), not read`, bytes: 0 };
+  }
   if (linkStat.size > MAX_UNTRACKED_BYTES) {
     return { text: null, skipped: `${linkStat.size} bytes exceeds ${MAX_UNTRACKED_BYTES} byte limit`, bytes: 0 };
   }
@@ -277,6 +321,9 @@ function readUntrackedFile(repoRoot, realRoot, relativePath, remainingBytes) {
     const openStat = fs.fstatSync(fd);
     if (!openStat.isFile() || !sameFile(openStat, linkStat)) {
       return { text: null, skipped: "changed while being read, not followed", bytes: 0 };
+    }
+    if (openStat.nlink > 1) {
+      return { text: null, skipped: `hard link (${openStat.nlink} names for one file), not read`, bytes: 0 };
     }
     let realPath;
     try {
@@ -344,17 +391,21 @@ function formatUntrackedFiles(repoRoot, untracked) {
   const unlisted = untracked.length - Math.min(untracked.length, MAX_UNTRACKED_ENTRIES);
   const summary = [
     `Included the content of ${included} of ${untracked.length} untracked file(s), ${MAX_UNTRACKED_TOTAL_BYTES - remainingBytes} bytes.`,
-    "Files marked skipped were not read: links are not followed, only regular files inside the repository are read, and the reads are capped. Inspect any skipped file yourself if it matters."
+    "Files marked skipped were not read: symbolic links are not followed, files with more than one hard link are not read, only regular files inside the repository are read, and the reads are capped. Inspect any skipped file yourself if it matters."
   ];
   if (unlisted > 0) {
-    summary.push(`${unlisted} more untracked file(s) are not listed here (limit ${MAX_UNTRACKED_ENTRIES}); see Git Status.`);
+    summary.push(
+      `${unlisted} more untracked file(s) are not listed here (limit ${MAX_UNTRACKED_ENTRIES}); run \`git ls-files --others --exclude-standard\` to list them.`
+    );
   }
   return [summary.join("\n"), ...entries].join("\n\n");
 }
 
 function collectWorkingTreeContext(cwd, state, options = {}) {
   const includeDiff = options.includeDiff !== false;
-  const status = gitChecked(cwd, ["status", "--short", "--untracked-files=all"]).stdout.trim();
+  const status = boundList(splitLines(gitChecked(cwd, ["status", "--short", "--untracked-files=all"]).stdout), {
+    command: "git status --short --untracked-files=all"
+  });
   const changedFiles = listUniqueFiles(state.staged, state.unstaged, state.untracked);
 
   let parts;
@@ -376,7 +427,12 @@ function collectWorkingTreeContext(cwd, state, options = {}) {
       formatSection("Git Status", status),
       formatSection("Staged Diff Stat", stagedStat),
       formatSection("Unstaged Diff Stat", unstagedStat),
-      formatSection("Changed Files", changedFiles.map(displayName).join("\n")),
+      formatSection(
+        "Changed Files",
+        boundList(changedFiles.map(displayName), {
+          command: "git status --short --untracked-files=all"
+        })
+      ),
       formatSection("Untracked Files", untrackedBody)
     ];
   }
@@ -393,9 +449,14 @@ function collectBranchContext(cwd, baseRef, options = {}) {
   const includeDiff = options.includeDiff !== false;
   const comparison = options.comparison ?? buildBranchComparison(cwd, baseRef);
   const currentBranch = getCurrentBranch(cwd);
-  const changedFiles = gitChecked(cwd, ["diff", "--name-only", comparison.commitRange]).stdout.trim().split("\n").filter(Boolean);
-  const logOutput = gitChecked(cwd, ["log", "--oneline", "--decorate", comparison.commitRange]).stdout.trim();
-  const diffStat = gitChecked(cwd, ["diff", "--stat", comparison.commitRange]).stdout.trim();
+  const changedFiles = splitLines(gitChecked(cwd, ["diff", "--name-only", comparison.commitRange]).stdout);
+  const logOutput = boundList(splitLines(gitChecked(cwd, ["log", "--oneline", "--decorate", comparison.commitRange]).stdout), {
+    command: `git log --oneline ${comparison.commitRange}`
+  });
+  const diffStat = boundList(splitLines(gitChecked(cwd, ["diff", "--stat", comparison.commitRange]).stdout), {
+    command: `git diff --stat ${comparison.commitRange}`,
+    keepLast: true
+  });
 
   return {
     mode: "branch",
@@ -412,7 +473,10 @@ function collectBranchContext(cwd, baseRef, options = {}) {
       : [
           formatSection("Commit Log", logOutput),
           formatSection("Diff Stat", diffStat),
-          formatSection("Changed Files", changedFiles.join("\n"))
+          formatSection(
+            "Changed Files",
+            boundList(changedFiles, { command: `git diff --name-only ${comparison.commitRange}` })
+          )
         ].join("\n"),
     changedFiles,
     comparison

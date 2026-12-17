@@ -326,7 +326,10 @@ test("untracked file reads stay within a total byte budget and name every file l
     assert.equal(listed, 200, "at most 200 files are listed");
     assert.equal(skippedForBudget, 200 - 131);
     assert.match(section, /Included the content of 131 of 300 untracked file\(s\), 131000 bytes\./);
-    assert.match(section, /100 more untracked file\(s\) are not listed here \(limit 200\); see Git Status\./);
+    assert.match(
+      section,
+      /100 more untracked file\(s\) are not listed here \(limit 200\); run `git ls-files --others --exclude-standard` to list them\./
+    );
     assert.ok(section.length < 128 * 1024 + 32 * 1024, `the section stays bounded (${section.length} bytes)`);
   }
 });
@@ -356,4 +359,119 @@ test("untracked names that only start with two dots are inside the repository", 
   assert.match(context.content, /### \.\.env\n```\nDOT_DOT_NAME_MARKER\n```/);
   assert.match(context.content, /### \.\.cache\/data\.txt\n```\nDOT_DOT_DIR_MARKER\n```/);
   assert.doesNotMatch(context.content, /outside the repository/);
+});
+
+// Follow-up to upstream #828: a hard link is another name for the same file, and the other name may be
+// outside the repository, so an untracked file with more than one link is not read.
+test("untracked hard links to files outside the repository are never read", () => {
+  const { cwd, outside } = makeRepoWithOutsideSentinel();
+  fs.linkSync(path.join(outside, "secret.txt"), path.join(cwd, "linked.txt"));
+  fs.writeFileSync(path.join(cwd, "plain.txt"), "PLAIN_MARKER\n");
+
+  const context = collectReviewContext(cwd, resolveReviewTarget(cwd, { scope: "working-tree" }), { includeDiff: true });
+
+  assert.doesNotMatch(context.content, /OUTSIDE_SENTINEL_828/);
+  assert.match(context.content, /### linked\.txt\n\(skipped: hard link \(2 names for one file\), not read\)/);
+  assert.match(context.content, /### plain\.txt\n```\nPLAIN_MARKER\n```/);
+});
+
+test("a hard link made between the check and the read is not read", () => {
+  const { cwd, outside } = makeRepoWithOutsideSentinel();
+  fs.writeFileSync(path.join(cwd, "late.txt"), "LATE_LINK_MARKER\n");
+
+  const context = withSwapAfterCheck(cwd, "late.txt", (file) => {
+    fs.linkSync(file, path.join(outside, "second-name.txt"));
+  }, () => collectReviewContext(cwd, resolveReviewTarget(cwd, { scope: "working-tree" }), { includeDiff: true }));
+
+  assert.doesNotMatch(context.content, /LATE_LINK_MARKER/);
+  assert.match(context.content, /### late\.txt\n\(skipped: hard link \(2 names for one file\), not read\)/);
+});
+
+function section(content, title) {
+  const start = content.indexOf(`## ${title}\n`);
+  assert.notEqual(start, -1, `the context has a ${title} section`);
+  const end = content.indexOf("\n## ", start + 1);
+  return content.slice(start, end === -1 ? undefined : end);
+}
+
+function bulletCount(text, pattern) {
+  return text.split("\n").filter((line) => pattern.test(line)).length;
+}
+
+test("status and changed-file lists in a working tree review are capped and say what was left out", () => {
+  const { cwd } = makeRepoWithOutsideSentinel();
+  for (let index = 0; index < 300; index += 1) {
+    fs.writeFileSync(path.join(cwd, `file-${String(index).padStart(3, "0")}.txt`), "x\n");
+  }
+
+  const context = collectReviewContext(cwd, resolveReviewTarget(cwd, { scope: "working-tree" }), { includeDiff: false });
+  const status = section(context.content, "Git Status");
+  const changed = section(context.content, "Changed Files");
+
+  assert.equal(bulletCount(status, /^\?\? file-\d{3}\.txt$/), 200);
+  assert.match(
+    status,
+    /\(100 more line\(s\) not shown; this list is capped at 200 lines and 32768 bytes\. Run `git status --short --untracked-files=all` to see all of it\.\)/
+  );
+  assert.equal(bulletCount(changed, /^file-\d{3}\.txt$/), 200);
+  assert.match(changed, /\(100 more line\(s\) not shown;/);
+  assert.equal(context.fileCount, 300, "the counts still cover every file");
+  assert.match(context.summary, /300 untracked file\(s\)/);
+});
+
+test("long names are capped by bytes as well as by lines", () => {
+  const { cwd } = makeRepoWithOutsideSentinel();
+  const longPart = "n".repeat(200);
+  for (let index = 0; index < 190; index += 1) {
+    fs.writeFileSync(path.join(cwd, `${longPart}-${String(index).padStart(3, "0")}.txt`), "x\n");
+  }
+
+  const context = collectReviewContext(cwd, resolveReviewTarget(cwd, { scope: "working-tree" }), { includeDiff: false });
+  const changed = section(context.content, "Changed Files");
+  const listed = bulletCount(changed, /^n{200}-\d{3}\.txt$/);
+
+  assert.ok(listed < 190, `fewer than all 190 names fit in 32 KiB (${listed} listed)`);
+  assert.ok(Buffer.byteLength(changed, "utf8") < 32 * 1024 + 512, "the section stays within its byte cap");
+  assert.match(changed, new RegExp(`\\(${190 - listed} more line\\(s\\) not shown;`));
+});
+
+test("commit log, diff stat and changed files in a branch review are capped, keeping the diff stat totals", () => {
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  fs.writeFileSync(path.join(cwd, "app.js"), "console.log('v1');\n");
+  run("git", ["add", "app.js"], { cwd });
+  run("git", ["commit", "-m", "init"], { cwd });
+  // 250 commits, each adding one file, written in one fast-import run so the test stays quick.
+  const stream = [];
+  for (let index = 0; index < 250; index += 1) {
+    const name = `f-${String(index).padStart(3, "0")}.txt`;
+    const message = `add ${name}`;
+    stream.push(
+      "commit refs/heads/feature",
+      "committer Codex Plugin Tests <tests@example.com> 1700000000 +0000",
+      `data ${Buffer.byteLength(message)}`,
+      message,
+      index === 0 ? "from refs/heads/main^0" : null,
+      `M 100644 inline ${name}`,
+      "data 2",
+      "x",
+      ""
+    );
+  }
+  const imported = run("git", ["fast-import", "--quiet"], { cwd, input: stream.filter((line) => line !== null).join("\n") + "\n" });
+  assert.equal(imported.status, 0, imported.stderr);
+  run("git", ["checkout", "-q", "feature"], { cwd });
+
+  const context = collectReviewContext(cwd, resolveReviewTarget(cwd, { base: "main" }), { includeDiff: false });
+  const log = section(context.content, "Commit Log");
+  const stat = section(context.content, "Diff Stat");
+  const changed = section(context.content, "Changed Files");
+
+  assert.equal(bulletCount(log, /add f-\d{3}\.txt$/), 200);
+  assert.match(log, /\(50 more line\(s\) not shown; .* Run `git log --oneline [0-9a-f]{40}\.\.HEAD` to see all of it\.\)/);
+  assert.equal(bulletCount(stat, /^ ?f-\d{3}\.txt \| 1 \+$/), 200);
+  assert.match(stat, /250 files changed, 250 insertions\(\+\)\n\(50 more line\(s\) not shown;/);
+  assert.equal(bulletCount(changed, /^f-\d{3}\.txt$/), 200);
+  assert.match(changed, /\(50 more line\(s\) not shown; .* Run `git diff --name-only [0-9a-f]{40}\.\.HEAD` to see all of it\.\)/);
+  assert.equal(context.fileCount, 250);
 });
