@@ -10,10 +10,14 @@ import { writeFileAtomic } from "./lib/locking.mjs";
 import { stopRecordedProcessTree } from "./lib/process.mjs";
 import { BROKER_ENDPOINT_ENV } from "./lib/app-server.mjs";
 import {
-  clearBrokerSession,
+  clearBrokerSessionFile,
+  clearBrokerUses,
+  listBrokerUseStateFiles,
   LOG_FILE_ENV,
-  loadBrokerSession,
+  loadBrokerSessionFile,
   PID_FILE_ENV,
+  pruneBrokerUses,
+  resolveBrokerStateFile,
   sendBrokerShutdown,
   teardownBrokerSession
 } from "./lib/broker-lifecycle.mjs";
@@ -107,21 +111,34 @@ function handleSessionStart(input) {
 
 async function handleSessionEnd(input) {
   const cwd = input.cwd || process.cwd();
+  const ownStateFile = resolveBrokerStateFile(cwd);
+  // This directory's broker, and every other workspace's broker this session used: a session that
+  // worked in a worktree or a second repository ends here, not there (upstream #543, #380).
+  const stateFiles = new Set([ownStateFile, ...listBrokerUseStateFiles(input.session_id)]);
+  await Promise.all([...stateFiles].map((stateFile) => endBroker(stateFile, stateFile === ownStateFile)));
+  clearBrokerUses(input.session_id);
+  pruneBrokerUses();
+}
+
+async function endBroker(stateFile, useEnvFallback) {
   const brokerSession =
-    loadBrokerSession(cwd) ??
-    (process.env[BROKER_ENDPOINT_ENV]
+    loadBrokerSessionFile(stateFile) ??
+    (useEnvFallback && process.env[BROKER_ENDPOINT_ENV]
       ? {
           endpoint: process.env[BROKER_ENDPOINT_ENV],
           pidFile: process.env[PID_FILE_ENV] ?? null,
           logFile: process.env[LOG_FILE_ENV] ?? null
         }
       : null);
-  const brokerEndpoint = brokerSession?.endpoint ?? null;
-  const pidFile = brokerSession?.pidFile ?? null;
-  const logFile = brokerSession?.logFile ?? null;
-  const sessionDir = brokerSession?.sessionDir ?? null;
-  const pid = brokerSession?.pid ?? null;
-  const pidMarker = brokerSession?.pidMarker ?? null;
+  if (!brokerSession) {
+    return;
+  }
+  const brokerEndpoint = brokerSession.endpoint ?? null;
+  const pidFile = brokerSession.pidFile ?? null;
+  const logFile = brokerSession.logFile ?? null;
+  const sessionDir = brokerSession.sessionDir ?? null;
+  const pid = brokerSession.pid ?? null;
+  const pidMarker = brokerSession.pidMarker ?? null;
 
   let shutdownAccepted = false;
   if (brokerEndpoint) {
@@ -163,7 +180,7 @@ async function handleSessionEnd(input) {
     process.stderr.write(`[codex] The shared broker (pid ${pid}) could not be stopped (${teardown.reason ?? "unknown"}); its record was kept.\n`);
     return;
   }
-  clearBrokerSession(cwd, brokerEndpoint ? { endpoint: brokerEndpoint } : {});
+  clearBrokerSessionFile(stateFile, brokerEndpoint ? { endpoint: brokerEndpoint } : {});
 }
 
 async function main() {
