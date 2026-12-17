@@ -354,7 +354,7 @@ export function listDescendantProcesses(pid, options = {}) {
   if (!Number.isInteger(pid) || pid <= 0 || platform === "win32") {
     return [];
   }
-  const table = readProcessTable(platform);
+  const table = readProcessTable(platform, options);
   const children = new Map();
   for (const entry of table) {
     if (!children.has(entry.ppid)) {
@@ -372,16 +372,15 @@ export function listDescendantProcesses(pid, options = {}) {
       }
       seen.add(entry.pid);
       queue.push(entry.pid);
-      const marker = entry.marker ?? getProcessStartMarker(entry.pid, { platform });
-      if (marker) {
-        found.push({ pid: entry.pid, marker });
+      if (entry.marker) {
+        found.push({ pid: entry.pid, marker: entry.marker });
       }
     }
   }
   return found;
 }
 
-function readProcessTable(platform) {
+function readProcessTable(platform, options = {}) {
   if (platform === "linux") {
     let names;
     try {
@@ -405,15 +404,20 @@ function readProcessTable(platform) {
     }
     return table;
   }
-  const result = runCommand("ps", ["-A", "-o", "pid=,ppid="], { shell: false });
+  // One call for the whole table, start times included: a `ps` per process would block for long
+  // with many MCP servers. The start time is the same text `ps -o lstart= -p <pid>` prints.
+  const result = (options.runCommandImpl ?? runCommand)("ps", ["-A", "-o", "pid=,ppid=,lstart="], { shell: false });
   if (result.status !== 0) {
     return [];
   }
-  return result.stdout
-    .split("\n")
-    .map((line) => line.trim().split(/\s+/).map(Number))
-    .filter(([pid, ppid]) => Number.isInteger(pid) && pid > 0 && Number.isInteger(ppid))
-    .map(([pid, ppid]) => ({ pid, ppid, marker: null }));
+  const table = [];
+  for (const line of result.stdout.split("\n")) {
+    const match = /^\s*(\d+)\s+(\d+)\s+(\S.*?)\s*$/.exec(line);
+    if (match) {
+      table.push({ pid: Number(match[1]), ppid: Number(match[2]), marker: `ps:${match[3]}` });
+    }
+  }
+  return table;
 }
 
 /**
@@ -423,30 +427,30 @@ function readProcessTable(platform) {
  */
 export async function stopListedProcesses(listed, options = {}) {
   const killImpl = options.killImpl ?? process.kill.bind(process);
-  const signalVerified = (signal) => {
-    let sent = 0;
-    for (const { pid, marker } of listed) {
+  const signalVerified = (entries, signal) =>
+    entries.filter(({ pid, marker }) => {
       if (!isSameProcess(pid, marker, options)) {
-        continue;
+        return false;
       }
       try {
         killImpl(pid, signal);
-        sent += 1;
+        return true;
       } catch {
-        // Already gone, or not ours to signal.
+        return false; // Already gone, or not ours to signal.
       }
-    }
-    return sent;
-  };
-  const terminated = signalVerified("SIGTERM");
-  if (terminated === 0) {
+    });
+  const terminated = signalVerified(listed, "SIGTERM");
+  if (terminated.length === 0) {
     return { terminated: 0, killed: 0 };
   }
+  // Identity was verified before signalling; while waiting, liveness is enough (and cheap
+  // everywhere), and the SIGKILL below verifies identity again.
+  const livenessOptions = { ...options, commandHint: null };
   const deadline = Date.now() + (options.graceMs ?? STOP_KILL_WAIT_MS);
-  while (Date.now() < deadline && listed.some(({ pid, marker }) => isSameProcess(pid, marker, options))) {
+  while (Date.now() < deadline && terminated.some(({ pid }) => probeProcessIdentity(pid, null, livenessOptions) !== "gone")) {
     await sleep(STOP_POLL_MS);
   }
-  return { terminated, killed: signalVerified("SIGKILL") };
+  return { terminated: terminated.length, killed: signalVerified(terminated, "SIGKILL").length };
 }
 
 function hasExited(child) {

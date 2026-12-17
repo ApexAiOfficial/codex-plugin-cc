@@ -9,6 +9,7 @@ import {
   getProcessStartMarker,
   isProcessAlive,
   listDescendantProcesses,
+  runCommand,
   stopListedProcesses,
   stopRecordedProcessTree,
   terminateProcessTree
@@ -165,6 +166,33 @@ test("listDescendantProcesses finds children and grandchildren, each with a star
   assert.deepEqual(listDescendantProcesses(leader.pid).map((entry) => entry.pid), [childPid]);
   assert.deepEqual(listDescendantProcesses(leader.pid, { platform: "win32" }), [], "Windows relies on taskkill /T");
   assert.deepEqual(listDescendantProcesses(0), []);
+});
+
+test("listDescendantProcesses reads the whole table with start times from one ps call off Linux", () => {
+  const calls = [];
+  const runCommandImpl = (command, args) => {
+    calls.push([command, ...args].join(" "));
+    return {
+      status: 0,
+      stdout: ["  100     1 Wed Dec 16 19:00:00 2026", "  200   100 Fri Dec  4 15:10:06 2026", "  300   200 Fri Dec  4 15:10:07 2026", "  400     1 Fri Dec  4 15:10:08 2026", ""].join("\n"),
+      stderr: ""
+    };
+  };
+  assert.deepEqual(listDescendantProcesses(100, { platform: "darwin", runCommandImpl }), [
+    { pid: 200, marker: "ps:Fri Dec  4 15:10:06 2026" },
+    { pid: 300, marker: "ps:Fri Dec  4 15:10:07 2026" }
+  ]);
+  assert.deepEqual(calls, ["ps -A -o pid=,ppid=,lstart="]);
+});
+
+test("a ps start time in the table is the marker getProcessStartMarker gives", { skip: process.platform === "win32" }, () => {
+  // The table and the per-process marker must agree, or no listed process would ever be signalled.
+  const table = runCommand("ps", ["-A", "-o", "pid=,ppid=,lstart="], { shell: false }).stdout;
+  const line = table.split("\n").find((row) => row.trim().startsWith(`${process.pid} `));
+  assert.ok(line, "this process is in the table");
+  const started = runCommand("ps", ["-o", "lstart=", "-p", String(process.pid)], { shell: false }).stdout.trim();
+  assert.ok(started);
+  assert.ok(line.trimEnd().endsWith(` ${started}`), `the same text, spacing included: ${JSON.stringify(line)} vs ${JSON.stringify(started)}`);
 });
 
 test("stopListedProcesses escalates to SIGKILL and never signals a different incarnation", { skip: process.platform === "win32" }, async (t) => {

@@ -115,7 +115,14 @@ async function handleSessionEnd(input) {
   // This directory's broker, and every other workspace's broker this session used: a session that
   // worked in a worktree or a second repository ends here, not there (upstream #543, #380).
   const stateFiles = new Set([ownStateFile, ...listBrokerUseStateFiles(input.session_id)]);
-  await Promise.all([...stateFiles].map((stateFile) => endBroker(stateFile, stateFile === ownStateFile)));
+  // Settled, not all: one unreadable or unstoppable broker must not cut short the others' stops.
+  const outcomes = await Promise.allSettled([...stateFiles].map((stateFile) => endBroker(stateFile, stateFile === ownStateFile)));
+  for (const outcome of outcomes) {
+    if (outcome.status === "rejected") {
+      const reason = outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason);
+      process.stderr.write(`[codex] A shared broker could not be ended: ${reason}\n`);
+    }
+  }
   clearBrokerUses(input.session_id);
   pruneBrokerUses();
 }

@@ -212,6 +212,9 @@ export function recordBrokerUse(cwd, claudeSessionId) {
   try {
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, path.basename(resolveStateDir(cwd))), "", "utf8");
+    // Rewriting an existing note does not touch the directory, and pruning goes by its time.
+    const now = new Date();
+    fs.utimesSync(dir, now, now);
   } catch {
     // See above: the idle timeout still applies.
   }
@@ -232,8 +235,12 @@ export function listBrokerUseStateFiles(claudeSessionId) {
 
 export function clearBrokerUses(claudeSessionId) {
   const dir = resolveBrokerUsesDir(claudeSessionId);
-  if (dir) {
-    fs.rmSync(dir, { recursive: true, force: true });
+  try {
+    if (dir) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  } catch {
+    // Left for pruning.
   }
 }
 

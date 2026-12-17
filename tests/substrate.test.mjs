@@ -391,6 +391,27 @@ test("SessionEnd also stops idle brokers this session used in other workspaces, 
     assert.ok(loadBrokerSession(foreign));
   }));
 
+test("SessionEnd still stops the other brokers when one noted broker record is broken", (t) =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "normal" }, async () => {
+    const home = repo();
+    const good = repo();
+    const broken = repo();
+    shutDownBrokerAfter(t, good);
+    const ending = `session-c-${process.pid}-${Date.now()}`;
+    t.after(() => clearBrokerUses(ending));
+    const session = await withEnv({ CODEX_COMPANION_SESSION_ID: ending }, () => ensureBrokerSession(good, { env: process.env }));
+    assert.ok(session);
+    saveBrokerSession(broken, { endpoint: "not-an-endpoint" });
+    recordBrokerUse(broken, ending);
+
+    const ended = await runSessionEndHook(home, { sessionId: ending });
+    assert.equal(ended.status, 0, ended.stderr);
+    assert.match(ended.stderr, /could not be ended: Unsupported broker endpoint/);
+    await waitFor(() => !isProcessAlive(session.pid), { timeoutMs: 5000 });
+    assert.equal(loadBrokerSession(good), null);
+    assert.deepEqual(listBrokerUseStateFiles(ending), [], "the notes are removed all the same");
+  }));
+
 test("broker-use notes never leave the state directory for an unsafe session id", () => {
   const dir = repo();
   for (const unsafe of ["../escape", "a/b", "", ".hidden"]) {
@@ -399,16 +420,22 @@ test("broker-use notes never leave the state directory for an unsafe session id"
   }
 });
 
-test("broker-use notes of a session that never ended are pruned once old", (t) => {
-  const dir = repo();
-  const stale = `session-stale-${process.pid}-${Date.now()}`;
-  t.after(() => clearBrokerUses(stale));
-  recordBrokerUse(dir, stale);
-  pruneBrokerUses({ olderThanMs: 60_000 });
-  assert.equal(listBrokerUseStateFiles(stale).length, 1, "a recent note is kept");
-  pruneBrokerUses({ olderThanMs: 60_000, now: Date.now() + 120_000 });
-  assert.deepEqual(listBrokerUseStateFiles(stale), [], "an old one is removed");
-});
+test("broker-use notes of a session that never ended are pruned once old, and an active session's are kept", () =>
+  // A state root of its own: pruning removes every session's old notes.
+  withEnv({ CLAUDE_PLUGIN_DATA: makeTempDir() }, () => {
+    const dir = repo();
+    const notes = (id) => path.join(process.env.CLAUDE_PLUGIN_DATA, "state", "broker-uses", id);
+    const weekAgo = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+    recordBrokerUse(dir, "session-stale");
+    recordBrokerUse(dir, "session-active");
+    fs.utimesSync(notes("session-stale"), weekAgo, weekAgo);
+    fs.utimesSync(notes("session-active"), weekAgo, weekAgo);
+    // The active session uses the same workspace again: its note already exists.
+    recordBrokerUse(dir, "session-active");
+    pruneBrokerUses();
+    assert.deepEqual(listBrokerUseStateFiles("session-stale"), [], "an old session's notes are removed");
+    assert.equal(listBrokerUseStateFiles("session-active").length, 1, "a session still in use keeps its notes");
+  }));
 
 // Regression (#540): with two sessions on one workspace, ending one of them must not kill the
 // other's turn. (The ifIdle shutdown landed in 1.1.0; this covers the whole path through the real
