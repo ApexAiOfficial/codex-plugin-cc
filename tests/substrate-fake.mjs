@@ -111,6 +111,14 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       if (!record) return send({ id: message.id, error: { code: -32600, message: "thread not found: " + p.threadId } });
       if (record.status !== "active") return send({ id: message.id, error: { code: -32600, message: "no active turn to interrupt" } });
       if (MODE === "interrupt-fails") return send({ id: message.id, error: { code: -32603, message: "internal error" } });
+      if (MODE === "late-subagent-turn" && !record.child) {
+        // A subagent whose thread, and then its turn, start while the parent is being interrupted.
+        const child = "thr_" + process.pid + "_" + nextThread++;
+        const childTurn = "turn_" + nextTurn++;
+        threads.set(child, { status: "idle", turns: [], child: true });
+        send({ method: "thread/started", params: { thread: thread(child, { parentThreadId: p.threadId }) } });
+        setTimeout(() => { threads.get(child).status = "active"; log({ event: "active", threadId: child }); send({ method: "turn/started", params: { threadId: child, turn: turn(childTurn) } }); }, 300);
+      }
       record.status = "idle";
       clearInterval(record.chatter);
       record.turns.push(turn(p.turnId, "interrupted"));
@@ -122,6 +130,12 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       const turnId = "turn_" + nextTurn++;
       const record = threads.get(threadId) || { status: "idle", turns: [] };
       threads.set(threadId, record);
+      if (MODE === "late-activation") {
+        // The turn is answered first and runs a moment later; until then it cannot be interrupted.
+        send({ id: message.id, result: { turn: turn(turnId) } });
+        setTimeout(() => { record.status = "active"; log({ event: "active", turnId }); send({ method: "turn/started", params: { threadId, turn: turn(turnId) } }); }, 500);
+        return;
+      }
       record.status = "active";
       if (MODE === "slow-turn-start") {
         // The turn runs, but its answer arrives late: its client may have left by then.
@@ -168,7 +182,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
         setTimeout(() => process.exit(3), 150);
         return;
       }
-      if (MODE === "hang-turn" || MODE === "interrupt-fails") {
+      if (MODE === "hang-turn" || MODE === "interrupt-fails" || MODE === "late-subagent-turn") {
         return;
       }
       if (MODE === "chatty-turn") {

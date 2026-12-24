@@ -289,13 +289,138 @@ test("a turn on the shared runtime that Codex does not confirm as ended is not c
   assert.equal(refused.status, 1, refused.stdout);
   assert.match(refused.stdout, /Not cancelled yet/);
   assert.match(refused.stdout, new RegExp(`Codex did not confirm that turn ${job.turnId} ended: .*internal error`));
-  assert.equal(readJob(dir, job.id).status, "running");
+  assert.match(refused.stdout, /Its worker is gone, so the job is recorded as failed\. The cancel stays open/);
+  assert.equal(readJob(dir, job.id).status, "failed");
+  const status = await companion(["status", job.id], { cwd: dir, env: mode });
+  assert.match(status.stdout, /Cancel requested, not confirmed: Codex did not confirm that turn/);
+  assert.match(status.stdout, new RegExp(`Cancel: /codex:cancel ${job.id}`));
   await task;
   // Its runtime is gone now, and the turn with it.
   await sendBrokerShutdown(loadBrokerSession(dir).endpoint);
   const repeated = await companion(["cancel", job.id], { cwd: dir, env: mode });
   assert.equal(repeated.status, 0, repeated.stdout);
   assert.equal(readJob(dir, job.id).status, "cancelled");
+});
+
+/** cancelJob in this process, with `denied` pids that the system refuses to signal. */
+async function cancelWithDenied(dir, id, ...denied) {
+  const { cancelJob } = await import("../plugins/codex/scripts/lib/job-cancel.mjs");
+  return cancelJob(dir, dir, id, {
+    gracefulMs: 300,
+    stop: {
+      graceMs: 300,
+      killImpl(pid, signal) {
+        if (denied.includes(Math.abs(pid))) {
+          throw Object.assign(new Error("kill EPERM"), { code: "EPERM" });
+        }
+        return process.kill(pid, signal);
+      }
+    }
+  });
+}
+
+test("a Codex process that cannot be verified is never recorded as ended, with or without a cancel", unixOnly, async (t) => {
+  // A marker of another platform stands for "the check gave no answer".
+  const unverifiable = `seen:${Date.now()}`;
+  for (const cancelFirst of [true, false]) {
+    const dir = repo();
+    const worker = await deadProcess();
+    const appServer = await startProcess(t, IDLE);
+    const record = { control: true, pid: worker.pid, pidMarker: worker.marker, appServerPid: appServer.pid, appServerMarker: unverifiable };
+    seedJobs(dir, { id: "task-doubt", ...record });
+    if (cancelFirst) {
+      assert.equal((await companion(["cancel", "task-doubt"], { cwd: dir })).status, 1);
+    }
+    const status = await companion(["status", "task-doubt"], { cwd: dir });
+    assert.match(status.stdout, new RegExp(`Pid ${appServer.pid}, the Codex process it started, may still be running`));
+    const job = readJob(dir, "task-doubt");
+    assert.equal(job.status, "failed");
+    assert.equal(job.appServerPid, appServer.pid, "the only handle on that process is kept");
+
+    const refused = await companion(["cancel", "task-doubt"], { cwd: dir });
+    assert.equal(refused.status, 1, refused.stdout);
+    assert.match(refused.stdout, /Not cancelled yet/);
+    process.kill(appServer.pid, "SIGKILL");
+    await waitFor(() => !isProcessAlive(appServer.pid));
+    const repeated = await companion(["cancel", "task-doubt"], { cwd: dir });
+    assert.match(repeated.stdout, /Cancelled task-doubt\./);
+    assert.equal(readJob(dir, "task-doubt").status, "cancelled");
+  }
+});
+
+const WITH_CHILD = `const c = require("node:child_process").spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+process.stdout.write(c.pid + "\\n");`;
+
+test("a child that survives a cancel keeps it open until that child is gone", unixOnly, async (t) => {
+  const dir = repo();
+  const worker = await startProcess(t, `${WITH_CHILD} setInterval(() => {}, 1000);`, { detached: false });
+  const child = Number(worker.first);
+  t.after(() => isProcessAlive(child) && process.kill(child, "SIGKILL"));
+  seedJobs(dir, { id: "task-child", control: true, pid: worker.pid, pidMarker: worker.marker });
+  for (const attempt of ["first", "second"]) {
+    const outcome = await cancelWithDenied(dir, "task-child", child);
+    assert.equal(outcome.confirmed, false, `${attempt} cancel`);
+    assert.equal(outcome.reason, "children-running");
+    assert.match(outcome.detail, new RegExp(`may still be running \\(pid ${child}\\)`));
+    assert.equal(isProcessAlive(worker.pid), false);
+    assert.equal(readJob(dir, "task-child").status, "failed");
+  }
+  assert.equal((await cancelWithDenied(dir, "task-child")).confirmed, true);
+  assert.equal(isProcessAlive(child), false);
+  assert.equal(readJob(dir, "task-child").status, "cancelled");
+});
+
+test("cancel also stops what a foreground command's private app-server leaves behind", unixOnly, async (t) => {
+  const dir = repo();
+  const worker = await startProcess(t, IDLE);
+  // Exits as soon as cancel looks at it: like an app-server whose stdin closed with its worker.
+  const appServer = await startProcess(t, `${WITH_CHILD} setInterval(() => { try { process.kill(${worker.pid}, 0); } catch { process.exit(0); } }, 20);`);
+  const child = Number(appServer.first);
+  t.after(() => isProcessAlive(child) && process.kill(child, "SIGKILL"));
+  seedJobs(dir, { id: "task-private", pid: worker.pid, pidMarker: worker.marker, appServerPid: appServer.pid, appServerMarker: appServer.marker });
+  const cancelled = await companion(["cancel", "task-private"], { cwd: dir });
+  assert.equal(cancelled.status, 0, cancelled.stdout);
+  assert.equal(isProcessAlive(child), false, "its MCP server or running command is gone too");
+});
+
+test("a status call during a cancel leaves the job to that cancel", unixOnly, async (t) => {
+  for (const denied of [false, true]) {
+    const dir = repo();
+    const worker = await startProcess(t, IDLE);
+    const appServer = await startProcess(t, `process.on("SIGTERM", () => {}); ${IDLE}`);
+    seedJobs(dir, { id: "task-polled", control: true, pid: worker.pid, pidMarker: worker.marker, appServerPid: appServer.pid, appServerMarker: appServer.marker });
+    const poll = setInterval(() => reconcileActiveJobs(dir), 25);
+    t.after(() => clearInterval(poll));
+    const outcome = await cancelWithDenied(dir, "task-polled", ...(denied ? [appServer.pid] : []));
+    clearInterval(poll);
+    const job = readJob(dir, "task-polled");
+    assert.equal(outcome.confirmed, !denied);
+    assert.equal(isProcessAlive(appServer.pid), denied);
+    assert.equal(job.status, denied ? "failed" : "cancelled");
+    assert.equal(job.appServerPid, denied ? appServer.pid : null);
+    assert.equal(fs.readFileSync(job.logFile, "utf8").includes("Cancelled by user."), !denied);
+  }
+});
+
+test("a cancel that was cut short is settled by the next look at the job, from what it left on record", unixOnly, async (t) => {
+  const dir = repo();
+  const [worker, canceller] = [await deadProcess(), await deadProcess()];
+  const child = await startProcess(t, IDLE);
+  seedJobs(dir, {
+    id: "task-cut",
+    control: true,
+    pid: worker.pid,
+    pidMarker: worker.marker,
+    cancelRequestedAt: new Date().toISOString(),
+    cancelling: { pid: canceller.pid, at: new Date().toISOString() },
+    cancelProblem: { reason: "interrupted", detail: "cut short", processes: [{ pid: child.pid, marker: child.marker }] }
+  });
+  reconcileActiveJobs(dir);
+  assert.equal(readJob(dir, "task-cut").status, "failed");
+  assert.match(readJob(dir, "task-cut").errorMessage, new RegExp(`may still be running \\(pid ${child.pid}\\)`));
+  const cancelled = await companion(["cancel", "task-cut"], { cwd: dir });
+  assert.equal(cancelled.status, 0, cancelled.stdout);
+  assert.equal(isProcessAlive(child.pid), false);
 });
 
 // ------------------------------------------------------------------------------------------

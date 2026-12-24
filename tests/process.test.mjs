@@ -317,9 +317,46 @@ test("a taskkill that is refused is a failed stop, not an exception", async () =
 
 test("a taskkill that stopped the process but not all of its tree is reported as unfinished", async () => {
   const { options } = fakeWindows({ createdMs: Date.now() - 5000, taskkill: { status: 255, stderr: "FEHLER: 4321" } });
+  const stop = (isAliveImpl) => stopRecordedProcessTree(process.pid, `seen:${Date.now()}`, { ...options, isAliveImpl });
+  // The message is localized, but it names the child, and that child still runs.
+  const survived = await stop((pid) => pid === 4321);
+  assert.equal(survived.stopped, false);
+  assert.equal(survived.reason, "children-running");
+  assert.deepEqual(survived.processes.map(({ pid, watchOnly }) => [pid, watchOnly]), [[4321, true]]);
+  // A child that ended by itself while its parent was stopped is reported the same way by taskkill.
+  assert.equal((await stop(() => false)).stopped, true);
+});
+
+test("a partial taskkill that names no process leaves the rest unknown, not gone", async () => {
+  const { options } = fakeWindows({ createdMs: Date.now() - 5000, taskkill: { status: 255, stderr: "FEHLER" } });
   const outcome = await stopRecordedProcessTree(process.pid, `seen:${Date.now()}`, { ...options, isAliveImpl: () => false });
   assert.equal(outcome.stopped, false);
-  assert.equal(outcome.reason, "children-running");
+  assert.equal(outcome.processes, null);
+});
+
+test("a process that is only watched is never signalled, and counts until it is gone", async () => {
+  const signals = [];
+  const outcome = await stopListedProcesses([{ pid: process.pid, marker: getProcessStartMarker(process.pid), watchOnly: true }], {
+    killImpl: (pid, signal) => signals.push([pid, signal])
+  });
+  assert.deepEqual(signals, []);
+  assert.deepEqual(outcome.left.map(({ pid }) => pid), [process.pid]);
+});
+
+test("a listed process that cannot be verified is left alone and counts as possibly running", { skip: process.platform === "win32" }, async () => {
+  const signals = [];
+  // No PowerShell here, so a Windows marker cannot be checked.
+  const outcome = await stopListedProcesses([{ pid: process.pid, marker: `seen:${Date.now()}` }], { killImpl: (pid, signal) => signals.push([pid, signal]) });
+  assert.deepEqual(signals, []);
+  assert.equal(outcome.left.length, 1);
+});
+
+test("past the caller's deadline a Windows process is not looked up, and stays unknown", () => {
+  const { options, calls } = fakeWindows({ createdMs: Date.now() - 5000 });
+  const marker = `seen:${Date.now()}`;
+  assert.equal(probeProcessIdentity(process.pid, marker, { ...options, deadline: Date.now() + 100 }), "unknown");
+  assert.deepEqual(calls, []);
+  assert.equal(probeProcessIdentity(process.pid, marker, { ...options, deadline: Date.now() + 5000 }), "same");
 });
 
 test("without its tree a process is stopped alone, on Windows and elsewhere", () => {

@@ -62,7 +62,7 @@ Records a decision with `--reason`. Accepting a worktree ticket with un-integrat
 
 ## cancel <ticket|job>
 
-Graceful: interrupt the live turn through the worker (partial evidence is recorded), then terminate the verified process tree only if it does not exit within about 10s. It says "Cancelled" only once the worker and its Codex process have ended. Otherwise it says "Not cancelled yet" with the reason, exits with code 1 and leaves the job active; run it again. A job that has already ended is reported with its status, also with exit code 1.
+Graceful: interrupt the live turn through the worker (partial evidence is recorded), then terminate the verified process tree only if it does not exit within about 10s. It says "Cancelled" only once the worker and its Codex process have ended. Otherwise it says "Not cancelled yet" with the reason, exits with code 1 and keeps the request open (`status` shows it; the job is listed as failed once its worker is gone); run it again. A job that has already ended is reported with its status, also with exit code 1.
 
 ## preflight
 

@@ -1,10 +1,11 @@
 import fs from "node:fs";
+import net from "node:net";
 import path from "node:path";
 import process from "node:process";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { initGitRepo, makeTempDir } from "./helpers.mjs";
 import { installSubstrateFake } from "./substrate-fake.mjs";
@@ -20,7 +21,7 @@ import {
   saveBrokerSession,
   sendBrokerShutdown
 } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
-import { runAppServerTurn } from "../plugins/codex/scripts/lib/codex.mjs";
+import { endSharedTurn, runAppServerTurn } from "../plugins/codex/scripts/lib/codex.mjs";
 import { getProcessStartMarker, isProcessAlive } from "../plugins/codex/scripts/lib/process.mjs";
 import { resolveTicketFile, upsertJob } from "../plugins/codex/scripts/lib/state.mjs";
 import { run } from "./helpers.mjs";
@@ -526,6 +527,68 @@ test("a turn whose start is answered only after its client left is interrupted t
       timeoutMs: 5000
     });
   }));
+
+test("a turn that becomes active only after its client left is still interrupted", (t) =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "late-activation" }, async () => {
+    const before = fake.entries().length;
+    const { client } = await brokerClient(repo(), t);
+    const { thread } = await client.request("thread/start", {});
+    await client.request("turn/start", { threadId: thread.id, input: [] });
+    await client.close();
+    const seen = () => fake.entries().slice(before).map((entry) => (entry.event === "active" ? "active" : entry.method));
+    await waitFor(() => seen().includes("thread/unsubscribe"), { timeoutMs: 6000 });
+    const order = seen();
+    assert.ok(order.indexOf("active") > 0, "the turn did start");
+    assert.ok(order.lastIndexOf("turn/interrupt") > order.indexOf("active"), "and was interrupted after that");
+    assert.ok(order.indexOf("thread/unsubscribe") > order.lastIndexOf("turn/interrupt"));
+  }));
+
+test("the turn of a subagent that starts while its parent is interrupted is interrupted too", (t) =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "late-subagent-turn" }, async () => {
+    const before = fake.entries().length;
+    const { client } = await brokerClient(repo(), t);
+    const { thread } = await client.request("thread/start", {});
+    await client.request("turn/start", { threadId: thread.id, input: [] });
+    await client.close();
+    const interrupted = () => fake.entries().slice(before).filter((entry) => entry.method === "turn/interrupt").map((entry) => entry.params.threadId);
+    await waitFor(() => interrupted().some((id) => id !== thread.id), { timeoutMs: 6000 });
+    assert.equal(interrupted()[0], thread.id);
+  }));
+
+test("ending a shared turn waits for one that is accepted but not active yet", (t) =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "late-activation" }, async () => {
+    const dir = repo();
+    const { client, session } = await brokerClient(dir, t);
+    const { thread } = await client.request("thread/start", {});
+    const { turn } = await client.request("turn/start", { threadId: thread.id, input: [] });
+    const outcome = await withEnv({ CODEX_COMPANION_APP_SERVER_ENDPOINT: session.endpoint }, () => endSharedTurn(dir, { threadId: thread.id, turnId: turn.id }));
+    assert.equal(outcome.ended, true);
+    assert.equal(outcome.interrupted, true, "a first refusal is no proof that the turn will not run");
+    await client.close();
+  }));
+
+test("ending a turn on a runtime that never answers is bounded, and leaves nothing open", async (t) => {
+  const dir = repo();
+  const socketPath = path.join(makeTempDir(), "wedged.sock");
+  const wedged = net.createServer({ allowHalfOpen: true }, () => {});
+  await new Promise((resolve) => wedged.listen(socketPath, () => resolve(undefined)));
+  t.after(() => wedged.close());
+  const source = `const { endSharedTurn } = await import(${JSON.stringify(pathToFileURL(path.join(path.dirname(SCRIPT), "lib", "codex.mjs")).href)});
+    console.log(JSON.stringify(await endSharedTurn(process.cwd(), { threadId: "thr", turnId: "turn" }, { timeoutMs: 500 })));`;
+  const started = Date.now();
+  // Its own process: it must be able to exit, with no socket left open.
+  const child = spawn(process.execPath, ["--input-type=module", "-e", source], {
+    cwd: dir,
+    env: { ...process.env, CODEX_COMPANION_APP_SERVER_ENDPOINT: `unix:${socketPath}` },
+    stdio: ["ignore", "pipe", "inherit"]
+  });
+  t.after(() => child.kill("SIGKILL"));
+  let output = "";
+  child.stdout.on("data", (chunk) => (output += chunk));
+  await new Promise((resolve) => child.once("close", resolve));
+  assert.equal(JSON.parse(output).ended, false);
+  assert.ok(Date.now() - started < 8000, "far less than the two-minute RPC timeout");
+});
 
 test("a turn that has ended is not interrupted when its client leaves", (t) =>
   withEnv({ FAKE_SUBSTRATE_MODE: "normal" }, async () => {
