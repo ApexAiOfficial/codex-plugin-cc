@@ -9,6 +9,7 @@ import {
   getProcessStartMarker,
   isProcessAlive,
   listDescendantProcesses,
+  mayStillRun,
   probeProcessIdentity,
   runCommand,
   stopListedProcesses,
@@ -228,7 +229,7 @@ test("what a process started is listed while it runs, and stopped after it has g
   assert.equal(isProcessAlive(childPid), true, "it outlives its parent");
   const { left } = await stopListedProcesses(listed);
   assert.deepEqual(left, []);
-  assert.equal(isProcessAlive(childPid), false);
+  assert.equal(mayStillRun(childPid, null), false);
 });
 
 test("a ps start time in the table is the marker getProcessStartMarker gives", { skip: process.platform === "win32" }, () => {
@@ -502,6 +503,6 @@ test("a live process is recognized by its marker, stopped, and then known to be 
   const outcome = await stopRecordedProcessTree(child.pid, marker, { commandHint: "--job-id task-real" });
   assert.equal(outcome.stopped, true, JSON.stringify(outcome));
   await exited;
-  assert.equal(isProcessAlive(child.pid), false);
+  assert.equal(mayStillRun(child.pid, null), false);
   assert.equal(probeProcessIdentity(child.pid, marker), "gone");
 });

@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { initGitRepo, makeTempDir } from "./helpers.mjs";
 import { installSubstrateFake } from "./substrate-fake.mjs";
 import { loadBrokerSession, sendBrokerShutdown } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
-import { getProcessStartMarker, isProcessAlive } from "../plugins/codex/scripts/lib/process.mjs";
+import { getProcessStartMarker, mayStillRun } from "../plugins/codex/scripts/lib/process.mjs";
 import { listJobs, resolveStateDir, resolveTicketFile } from "../plugins/codex/scripts/lib/state.mjs";
 import { reconcileActiveJobs, writeQueuedJob } from "../plugins/codex/scripts/lib/tracked-jobs.mjs";
 
@@ -24,6 +24,8 @@ const STOP_HOOK = path.join(SCRIPTS, "stop-review-gate-hook.mjs");
 const binDir = makeTempDir();
 const fake = installSubstrateFake(binDir);
 
+/** False for a process that has exited but that its parent, often this test, has not reaped yet: signal 0 still finds it. */
+const isRunning = (pid) => mayStillRun(pid, null);
 const IDLE = "process.stdout.write('ready\\n'); setInterval(() => {}, 1000);";
 // A start marker that no live process has: what the record of a process looks like whose pid was reused.
 const OTHER_INCARNATION = process.platform === "linux" ? "linux:1" : "ps-utc:Thu Jan  1 00:00:00 1970";
@@ -138,7 +140,7 @@ async function assertStrangerLeftAlone(t, extra) {
 
   const cancelled = await companion(["cancel", "task-reused"], { cwd: dir });
 
-  assert.equal(isProcessAlive(stranger.pid), true, "the stranger still runs");
+  assert.equal(isRunning(stranger.pid), true, "the stranger still runs");
   assert.equal(cancelled.status, 0, cancelled.stderr);
   assert.match(cancelled.stdout, /Cancelled task-reused\./);
   assert.match(cancelled.stdout, /Another program has that pid now and was left alone/);
@@ -165,7 +167,7 @@ test("cancel leaves an unrelated live process alone that got the pid of the job'
     appServerMarker: OTHER_INCARNATION
   });
   const cancelled = await companion(["cancel", "task-server-reused"], { cwd: dir });
-  assert.equal(isProcessAlive(stranger.pid), true, "the stranger still runs");
+  assert.equal(isRunning(stranger.pid), true, "the stranger still runs");
   assert.equal(cancelled.status, 0, cancelled.stdout);
   assert.equal(readJob(dir, "task-server-reused").status, "cancelled");
 });
@@ -188,8 +190,8 @@ test("cancel stops a foreground command that has no process group of its own, an
 
   assert.equal(cancelled.status, 0, cancelled.stdout);
   assert.match(cancelled.stdout, /Cancelled task-foreground\./);
-  assert.equal(isProcessAlive(foreground.pid), false, "cancelled means it has ended");
-  assert.equal(isProcessAlive(brokerPid), true, "the shared broker it started still runs");
+  assert.equal(isRunning(foreground.pid), false, "cancelled means it has ended");
+  assert.equal(isRunning(brokerPid), true, "the shared broker it started still runs");
 });
 
 test("cancel says cancelled only after a process that ignores SIGTERM is really gone", unixOnly, async (t) => {
@@ -197,7 +199,7 @@ test("cancel says cancelled only after a process that ignores SIGTERM is really 
   const worker = await startProcess(t, `process.on("SIGTERM", () => {}); ${IDLE}`);
   seedJobs(dir, { id: "task-stubborn", pid: worker.pid, pidMarker: worker.marker });
   const cancelled = await companion(["cancel", "task-stubborn", "--json"], { cwd: dir });
-  assert.equal(isProcessAlive(worker.pid), false, "it ended before the command said so");
+  assert.equal(isRunning(worker.pid), false, "it ended before the command said so");
   assert.equal(cancelled.status, 0, cancelled.stderr);
   const payload = JSON.parse(cancelled.stdout);
   assert.equal(payload.status, "cancelled");
@@ -223,7 +225,7 @@ test("cancel stops a background worker that hangs, what it started, and its app-
   const cancelled = await companion(["cancel", "task-tree"], { cwd: dir });
   assert.equal(cancelled.status, 0, cancelled.stdout);
   for (const pid of [worker.pid, Number(worker.first), appServer.pid]) {
-    assert.equal(isProcessAlive(pid), false);
+    assert.equal(isRunning(pid), false);
   }
   assert.equal(readJob(dir, "task-tree").appServerPid ?? null, null);
 });
@@ -241,7 +243,7 @@ test("a cancel that cannot verify the process changes nothing about it, says so,
   assert.match(refused.stdout, /Not cancelled yet: task-unverified/);
   assert.match(refused.stdout, new RegExp(`pid ${worker.pid} is running, but it could not be verified as its process, so it was left alone`));
   assert.doesNotMatch(refused.stdout, /^Cancelled/m);
-  assert.equal(isProcessAlive(worker.pid), true);
+  assert.equal(isRunning(worker.pid), true);
   const job = readJob(dir, "task-unverified");
   assert.equal(job.status, "running");
   assert.equal(job.pid, worker.pid, "the only handle on that process is kept");
@@ -252,7 +254,7 @@ test("a cancel that cannot verify the process changes nothing about it, says so,
   assert.match(status.stdout, /Cancel requested, not confirmed: pid \d+ is running/);
 
   process.kill(worker.pid, "SIGKILL");
-  await waitFor(() => !isProcessAlive(worker.pid));
+  await waitFor(() => !isRunning(worker.pid));
   const repeated = await companion(["cancel", "task-unverified"], { cwd: dir });
   assert.equal(repeated.status, 0, repeated.stdout);
   assert.match(repeated.stdout, /Cancelled task-unverified\./);
@@ -375,7 +377,7 @@ test("a Codex process that cannot be verified is never recorded as ended, with o
     assert.equal(refused.status, 1, refused.stdout);
     assert.match(refused.stdout, /Not cancelled yet/);
     process.kill(appServer.pid, "SIGKILL");
-    await waitFor(() => !isProcessAlive(appServer.pid));
+    await waitFor(() => !isRunning(appServer.pid));
     const repeated = await companion(["cancel", "task-doubt"], { cwd: dir });
     assert.match(repeated.stdout, /Cancelled task-doubt\./);
     assert.equal(readJob(dir, "task-doubt").status, "cancelled");
@@ -389,18 +391,18 @@ test("a child that survives a cancel keeps it open until that child is gone", un
   const dir = repo();
   const worker = await startProcess(t, `${WITH_CHILD} setInterval(() => {}, 1000);`, { detached: false });
   const child = Number(worker.first);
-  t.after(() => isProcessAlive(child) && process.kill(child, "SIGKILL"));
+  t.after(() => isRunning(child) && process.kill(child, "SIGKILL"));
   seedJobs(dir, { id: "task-child", control: true, pid: worker.pid, pidMarker: worker.marker });
   for (const attempt of ["first", "second"]) {
     const outcome = await cancelWithDenied(dir, "task-child", child);
     assert.equal(outcome.confirmed, false, `${attempt} cancel`);
     assert.equal(outcome.reason, "children-running");
     assert.match(outcome.detail, new RegExp(`may still be running \\(pid ${child}\\)`));
-    assert.equal(isProcessAlive(worker.pid), false);
+    assert.equal(isRunning(worker.pid), false);
     assert.equal(readJob(dir, "task-child").status, "failed");
   }
   assert.equal((await cancelWithDenied(dir, "task-child")).confirmed, true);
-  assert.equal(isProcessAlive(child), false);
+  assert.equal(isRunning(child), false);
   assert.equal(readJob(dir, "task-child").status, "cancelled");
 });
 
@@ -410,11 +412,11 @@ test("cancel also stops what a foreground command's private app-server leaves be
   // Exits as soon as cancel looks at it: like an app-server whose stdin closed with its worker.
   const appServer = await startProcess(t, `${WITH_CHILD} setInterval(() => { try { process.kill(${worker.pid}, 0); } catch { process.exit(0); } }, 20);`);
   const child = Number(appServer.first);
-  t.after(() => isProcessAlive(child) && process.kill(child, "SIGKILL"));
+  t.after(() => isRunning(child) && process.kill(child, "SIGKILL"));
   seedJobs(dir, { id: "task-private", pid: worker.pid, pidMarker: worker.marker, appServerPid: appServer.pid, appServerMarker: appServer.marker });
   const cancelled = await companion(["cancel", "task-private"], { cwd: dir });
   assert.equal(cancelled.status, 0, cancelled.stdout);
-  assert.equal(isProcessAlive(child), false, "its MCP server or running command is gone too");
+  assert.equal(isRunning(child), false, "its MCP server or running command is gone too");
 });
 
 /** cancelJob as on Windows, for real processes: `table` rows are [pid, parent pid], null when PowerShell cannot list them. */
@@ -456,14 +458,14 @@ test("on Windows too, what a private app-server started is stopped, or the cance
   const listed = await seed("task-listed");
   const outcome = await cancelOnWindows(listed.dir, "task-listed", [[listed.worker.pid, 1], [listed.appServer.pid, listed.worker.pid], [listed.child.pid, listed.appServer.pid]]);
   assert.equal(outcome.confirmed, true, outcome.detail);
-  assert.equal(isProcessAlive(listed.child.pid), false);
+  assert.equal(isRunning(listed.child.pid), false);
   assert.equal(readJob(listed.dir, "task-listed").status, "cancelled");
 
   const unlisted = await seed("task-unlisted");
   const refused = await cancelOnWindows(unlisted.dir, "task-unlisted", null);
   assert.equal(refused.confirmed, false);
   assert.match(refused.detail, /did not say which/);
-  assert.equal(isProcessAlive(unlisted.child.pid), true);
+  assert.equal(isRunning(unlisted.child.pid), true);
   assert.equal(readJob(unlisted.dir, "task-unlisted").cancelProblem.unlisted, true);
   // Nothing more can be checked, so the second answer is the last: failed, never "cancelled".
   const second = await cancelOnWindows(unlisted.dir, "task-unlisted", null);
@@ -496,7 +498,7 @@ test("a ticket's cancel can be repeated by its name, and nothing builds on the t
   assert.notEqual(followup.status, 0);
   assert.match(followup.stderr, /The last turn of T1 may still be running/);
   process.kill(appServer.pid, "SIGKILL");
-  await waitFor(() => !isProcessAlive(appServer.pid));
+  await waitFor(() => !isRunning(appServer.pid));
   assert.equal((await companion(["cancel", "T1"], { cwd: dir })).status, 0);
   assert.equal(readJob(dir, "ticket-j1").status, "cancelled");
 });
@@ -533,7 +535,7 @@ test("a status call during a cancel leaves the job to that cancel", unixOnly, as
     clearInterval(poll);
     const job = readJob(dir, "task-polled");
     assert.equal(outcome.confirmed, !denied);
-    assert.equal(isProcessAlive(appServer.pid), denied);
+    assert.equal(isRunning(appServer.pid), denied);
     assert.equal(job.status, denied ? "failed" : "cancelled");
     assert.equal(job.appServerPid, denied ? appServer.pid : null);
     assert.equal(fs.readFileSync(job.logFile, "utf8").includes("Cancelled by user."), !denied);
@@ -558,7 +560,7 @@ test("a cancel that was cut short is settled by the next look at the job, from w
   assert.match(readJob(dir, "task-cut").errorMessage, new RegExp(`may still be running \\(pid ${child.pid}\\)`));
   const cancelled = await companion(["cancel", "task-cut"], { cwd: dir });
   assert.equal(cancelled.status, 0, cancelled.stdout);
-  assert.equal(isProcessAlive(child.pid), false);
+  assert.equal(isRunning(child.pid), false);
 });
 
 // ------------------------------------------------------------------------------------------
@@ -633,7 +635,7 @@ test("a job id prefix that fits jobs in different states is ambiguous, not silen
     assert.equal(outcome.status, 1, command);
     assert.match(outcome.stderr, /"task-ab" is ambiguous/, command);
   }
-  assert.equal(isProcessAlive(worker.pid), true);
+  assert.equal(isRunning(worker.pid), true);
   assert.equal(readJob(dir, "task-ab2").status, "running");
 });
 
@@ -669,7 +671,7 @@ test("a dead worker whose Codex process still runs is reported with that pid, an
 
   const cancelled = await companion(["cancel", "task-orphan"], { cwd: dir });
   assert.equal(cancelled.status, 0, cancelled.stdout);
-  assert.equal(isProcessAlive(appServer.pid), false);
+  assert.equal(isRunning(appServer.pid), false);
   assert.equal(readJob(dir, "task-orphan").status, "cancelled");
 });
 
@@ -719,7 +721,7 @@ test("cancel ends a foreground task's turn, and the shared runtime it started go
   const interrupts = fake.entries().slice(before).filter((entry) => entry.method === "turn/interrupt");
   assert.deepEqual(interrupts.map((entry) => entry.params), [{ threadId: job.threadId, turnId: job.turnId }]);
   assert.equal(readJob(dir, job.id).status, "cancelled");
-  assert.equal(isProcessAlive(broker.pid), true, "other sessions may be using it");
+  assert.equal(isRunning(broker.pid), true, "other sessions may be using it");
 });
 
 // #634, #228: the host kills the command (a tool timeout, a closed terminal); its Codex turn went on
