@@ -4,7 +4,7 @@ import path from "node:path";
 import process from "node:process";
 
 import { resolveCodexBinary } from "./app-server.mjs";
-import { loadBrokerSession, waitForBrokerEndpoint } from "./broker-lifecycle.mjs";
+import { brokerIdentity, loadBrokerSession, waitForBrokerEndpoint } from "./broker-lifecycle.mjs";
 import { binaryAvailable, getProcessStartMarker, probeProcessIdentity, runCommand } from "./process.mjs";
 import {
   ACTIVE_JOB_STATUSES,
@@ -19,7 +19,6 @@ import { resolveWorkspaceRoot } from "./workspace.mjs";
 const STALE_HEARTBEAT_MS = 90000;
 const OLD_RETAINED_WORKTREE_MS = 14 * 24 * 60 * 60 * 1000;
 const TERMINAL_JOB_STATUSES = new Set(["completed", "failed", "cancelled"]);
-const BROKER_COMMAND_HINT = "app-server-broker.mjs";
 const TICKET_REF_PREFIX = "refs/codex-companion/tickets/";
 
 function firstLine(value) {
@@ -218,15 +217,18 @@ function inspectLock(lockPath) {
 }
 
 function markerCapability(platform) {
+  const marker = getProcessStartMarker(process.pid, { platform });
   if (platform === "win32") {
+    const verified = probeProcessIdentity(process.pid, marker, { platform }) === "same";
     return {
-      status: "WARN",
-      summary: "Process start markers are unavailable on Windows; liveness identity is best-effort.",
-      fix: "Confirm process command lines manually before running cancel or removing stale metadata.",
-      data: { platform, source: "none", verified: false }
+      status: verified ? "OK" : "WARN",
+      summary: verified
+        ? "Process identity uses creation times read through PowerShell; kill safety is verified."
+        : "Process creation times cannot be read through PowerShell; process identity is unknown, so cancel stops nothing.",
+      fix: verified ? "No action needed." : "Make sure powershell.exe runs and can query Win32_Process.",
+      data: { platform, source: "powershell", verified }
     };
   }
-  const marker = getProcessStartMarker(process.pid, { platform });
   if (platform === "linux") {
     return marker
       ? {
@@ -488,7 +490,7 @@ export async function collectDoctorReport(cwd, options = {}) {
     report.add("OK", "broker-session", "No broker session metadata is present; the broker starts lazily when needed.", "No action needed.", { path: brokerFile });
   } else {
     const identity = Number.isInteger(broker.pid)
-      ? probeProcessIdentity(broker.pid, broker.pidMarker ?? null, { commandHint: BROKER_COMMAND_HINT })
+      ? brokerIdentity(broker)
       : "gone";
     const identityStatus = identity === "same" ? "OK" : identity === "different" ? "FAIL" : "WARN";
     report.add(

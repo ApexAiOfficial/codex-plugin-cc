@@ -12,7 +12,7 @@ import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
 import { getConfig, listJobs } from "./lib/state.mjs";
 import { sortJobsNewestFirst } from "./lib/job-control.mjs";
 import { findUnsurfacedTicketTurns, markTicketTurnsNudged } from "./lib/ticket-commands.mjs";
-import { SESSION_ID_ENV } from "./lib/tracked-jobs.mjs";
+import { reconcileActiveJobs, SESSION_ID_ENV } from "./lib/tracked-jobs.mjs";
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
 
 const STOP_REVIEW_TIMEOUT_MS = 15 * 60 * 1000;
@@ -180,6 +180,11 @@ function main() {
     return;
   }
 
+  try {
+    reconcileActiveJobs(workspaceRoot);
+  } catch {
+    // Only the note below could be out of date.
+  }
   const jobs = sortJobsNewestFirst(filterJobsForCurrentSession(listJobs(workspaceRoot), input));
   const runningJob = jobs.find((job) => job.status === "queued" || job.status === "running");
   // Ticket turns are meant to run on while Claude works; their completion is reported by the

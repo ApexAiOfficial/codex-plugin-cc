@@ -167,11 +167,20 @@ async function isBrokerEndpointReady(endpoint, timeoutMs) {
   }
 }
 
-function brokerIdentity(session) {
+/**
+ * Command-line text that names this broker and no other: its endpoint. Every broker runs the same
+ * script, so the script name alone would also match another workspace's broker that got the pid.
+ */
+export function brokerCommandHint(session) {
+  return session?.endpoint ?? BROKER_COMMAND_HINT;
+}
+
+/** "same", "different", "gone" or "unknown" (see probeProcessIdentity) for a recorded broker. */
+export function brokerIdentity(session) {
   if (!Number.isInteger(session?.pid)) {
     return "gone";
   }
-  return probeProcessIdentity(session.pid, session.pidMarker ?? null, { commandHint: BROKER_COMMAND_HINT });
+  return probeProcessIdentity(session.pid, session.pidMarker ?? null, { commandHint: brokerCommandHint(session) });
 }
 
 /**

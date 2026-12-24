@@ -52,7 +52,8 @@ function normalizeProgressEvent(value) {
       turnId: typeof value.turnId === "string" && value.turnId.trim() ? value.turnId.trim() : null,
       stderrMessage: value.stderrMessage == null ? null : String(value.stderrMessage).trim(),
       logTitle: typeof value.logTitle === "string" && value.logTitle.trim() ? value.logTitle.trim() : null,
-      logBody: value.logBody == null ? null : String(value.logBody).trimEnd()
+      logBody: value.logBody == null ? null : String(value.logBody).trimEnd(),
+      appServer: value.appServer ?? null
     };
   }
 
@@ -63,7 +64,8 @@ function normalizeProgressEvent(value) {
     turnId: null,
     stderrMessage: String(value ?? "").trim(),
     logTitle: null,
-    logBody: null
+    logBody: null,
+    appServer: null
   };
 }
 
@@ -126,6 +128,12 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
     if (normalized.turnId && normalized.turnId !== lastTurnId) {
       lastTurnId = normalized.turnId;
       patch.turnId = normalized.turnId;
+      changed = true;
+    }
+
+    if (normalized.appServer) {
+      patch.appServerPid = normalized.appServer.pid;
+      patch.appServerMarker = normalized.appServer.marker;
       changed = true;
     }
 
@@ -244,6 +252,16 @@ export function enqueueDetachedJob({ scriptPath, cwd, job, request, logFile }) {
   return queued;
 }
 
+/** What every finished job's record has in common: nothing of it runs any more. */
+export function finishedJobFields(status) {
+  return { status, phase: status === "completed" ? "done" : status, pid: null, appServerPid: null, appServerMarker: null, completedAt: nowIso() };
+}
+
+/** The status of a job that ended by itself: a cancel that was asked for explains a failure. */
+function endStatus(stored, status) {
+  return stored?.status === "cancelled" || (stored?.cancelRequestedAt && status === "failed") ? "cancelled" : status;
+}
+
 export async function runTrackedJob(job, runner, options = {}) {
   const runningRecord = {
     ...job,
@@ -256,6 +274,10 @@ export async function runTrackedJob(job, runner, options = {}) {
     logFile: options.logFile ?? job.logFile ?? null
   };
   withStateLock(job.workspaceRoot, () => {
+    // Cancelled while it was queued: the cancel already said so, and it must stay true.
+    if (TERMINAL_JOB_STATUSES.has(readStoredJobOrNull(job.workspaceRoot, job.id)?.status)) {
+      throw new Error(`Job ${job.id} ended before its worker started; not running it.`);
+    }
     writeJobFile(job.workspaceRoot, job.id, runningRecord);
     upsertJob(job.workspaceRoot, indexRecord(runningRecord));
   });
@@ -263,22 +285,18 @@ export async function runTrackedJob(job, runner, options = {}) {
   try {
     const execution = await runner();
     const completionStatus = execution.exitStatus === 0 ? "completed" : "failed";
-    const completedAt = nowIso();
     withStateLock(job.workspaceRoot, () => {
       const stored = readStoredJobOrNull(job.workspaceRoot, job.id);
       // A cancel that already landed wins over a late completion write.
-      const status = stored?.status === "cancelled" ? "cancelled" : (execution.statusOverride ?? completionStatus);
-      const phase = status === "completed" ? "done" : status;
+      const status = endStatus(stored, execution.statusOverride ?? completionStatus);
+      const finished = finishedJobFields(status);
       const base = { ...runningRecord, ...(stored ?? {}) };
       const errorMessage = status === "failed" ? execution.errorMessage ?? base.errorMessage ?? null : base.errorMessage ?? null;
       writeJobFile(job.workspaceRoot, job.id, {
         ...base,
-        status,
+        ...finished,
         threadId: execution.threadId ?? base.threadId ?? null,
         turnId: execution.turnId ?? base.turnId ?? null,
-        pid: null,
-        phase,
-        completedAt,
         failureKind: execution.failureKind ?? null,
         errorMessage,
         result: execution.payload,
@@ -286,52 +304,37 @@ export async function runTrackedJob(job, runner, options = {}) {
       });
       upsertJob(job.workspaceRoot, {
         id: job.id,
-        status,
+        ...finished,
         threadId: execution.threadId ?? null,
         turnId: execution.turnId ?? null,
         summary: execution.summary,
-        phase,
         failureKind: execution.failureKind ?? null,
-        errorMessage,
-        pid: null,
-        completedAt
+        errorMessage
       });
     });
     appendLogBlock(options.logFile ?? job.logFile ?? null, "Final output", execution.rendered);
     return execution;
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : String(error);
-    const completedAt = nowIso();
     withStateLock(job.workspaceRoot, () => {
       const existing = readStoredJobOrNull(job.workspaceRoot, job.id) ?? runningRecord;
-      const status = existing.status === "cancelled" ? "cancelled" : "failed";
+      const finished = finishedJobFields(endStatus(existing, "failed"));
       writeJobFile(job.workspaceRoot, job.id, {
         ...existing,
-        status,
-        phase: status,
+        ...finished,
         errorMessage: existing.errorMessage ?? errorMessage,
-        pid: null,
-        completedAt,
         logFile: options.logFile ?? job.logFile ?? existing.logFile ?? null
       });
       upsertJob(job.workspaceRoot, {
         id: job.id,
-        status,
-        phase: status,
-        pid: null,
-        errorMessage: existing.errorMessage ?? errorMessage,
-        completedAt
+        ...finished,
+        errorMessage: existing.errorMessage ?? errorMessage
       });
     });
     throw error;
   }
 }
 
-/**
- * Reconcile jobs recorded as active against real processes. A worker that died without
- * recording a result (crash, OOM, reboot, killed shell) is marked failed with failureKind
- * "worker-lost" instead of staying "running" forever. Returns the ids that were reconciled.
- */
 function isWorkerDead(job) {
   if (!Number.isInteger(job.pid)) {
     // A queued job whose worker never recorded a pid: the launch did not complete.
@@ -342,6 +345,33 @@ function isWorkerDead(job) {
   return identity === "gone" || identity === "different";
 }
 
+/** How a job ends whose worker is gone without a result of its own. */
+function lostWorkerFields(job) {
+  const serverPid = job.appServerPid ?? null;
+  const serverRunning = Number.isInteger(serverPid) && probeProcessIdentity(serverPid, job.appServerMarker ?? null) === "same";
+  // Proof that nothing is left: the job had an app-server of its own, that one is gone too, and no
+  // cancel saw leftovers. A turn on the shared broker is not proven over from here.
+  const ownRuntime = Boolean(job.control || serverPid);
+  if (job.cancelRequestedAt && ownRuntime && !serverRunning && job.cancelProblem?.reason !== "children-running") {
+    return { ...finishedJobFields("cancelled"), cancelProblem: null, errorMessage: "Cancelled by user." };
+  }
+  return {
+    ...finishedJobFields("failed"),
+    failureKind: "worker-lost",
+    errorMessage: `The Codex worker process exited without recording a result.${
+      serverRunning ? ` The Codex process it started (pid ${serverPid}) is still running; /codex:cancel ${job.id} stops it.` : ""
+    }`,
+    // Kept while it runs: it is the only handle on that process.
+    ...(serverRunning ? { appServerPid: serverPid, appServerMarker: job.appServerMarker ?? null } : {})
+  };
+}
+
+/**
+ * Reconcile jobs recorded as active against real processes. A worker that died without
+ * recording a result (crash, OOM, reboot, killed shell) is marked failed with failureKind
+ * "worker-lost" instead of staying "running" forever, or cancelled if a cancel was under way.
+ * Returns the ids that were reconciled.
+ */
 export function reconcileActiveJobs(workspaceRoot) {
   const candidates = listJobs(workspaceRoot).filter((job) => ACTIVE_JOB_STATUSES.has(job.status) && isWorkerDead(job));
   if (candidates.length === 0) {
@@ -361,35 +391,17 @@ export function reconcileActiveJobs(workspaceRoot) {
         // The worker finished its job file but died before updating the index.
         upsertJob(workspaceRoot, {
           id: job.id,
-          status: stored.status,
+          ...finishedJobFields(stored.status),
           phase: stored.phase ?? stored.status,
-          pid: null,
           completedAt: stored.completedAt ?? nowIso()
         });
         reconciled.push(job.id);
         continue;
       }
-      const completedAt = nowIso();
-      const errorMessage = "The Codex worker process exited without recording a result.";
-      writeJobFile(workspaceRoot, job.id, {
-        ...(stored ?? job),
-        status: "failed",
-        phase: "failed",
-        failureKind: "worker-lost",
-        errorMessage,
-        pid: null,
-        completedAt
-      });
-      upsertJob(workspaceRoot, {
-        id: job.id,
-        status: "failed",
-        phase: "failed",
-        failureKind: "worker-lost",
-        errorMessage,
-        pid: null,
-        completedAt
-      });
-      appendLogLine(job.logFile, errorMessage);
+      const lost = lostWorkerFields({ ...job, ...stored });
+      writeJobFile(workspaceRoot, job.id, { ...(stored ?? job), ...lost });
+      upsertJob(workspaceRoot, { id: job.id, ...lost });
+      appendLogLine(job.logFile, lost.errorMessage);
       reconciled.push(job.id);
     }
   });

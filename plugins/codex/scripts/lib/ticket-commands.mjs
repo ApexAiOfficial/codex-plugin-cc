@@ -20,7 +20,7 @@ import { ensureGitRepository } from "./git.mjs";
 import { withFileLock } from "./locking.mjs";
 import { fetchModelCatalog, loadModelCatalog, renderModelCatalog, validateModelChoice } from "./models.mjs";
 import { pinCapacityThread, unpinCapacityThreads } from "./capacity.mjs";
-import { getProcessStartMarker, probeProcessIdentity, terminateRecordedProcessTree } from "./process.mjs";
+import { getProcessStartMarker, probeProcessIdentity } from "./process.mjs";
 import {
   ACTIVE_JOB_STATUSES,
   generateJobId,
@@ -86,7 +86,6 @@ const DEFAULT_MAX_PARALLEL_TICKETS = 3;
 const DEFAULT_ACCEPTANCE_TIMEOUT_MS = 20 * 60 * 1000;
 const TRACE_OUTPUT_LIMIT = 16000;
 const VERIFY_OUTPUT_LIMIT = 6000;
-const GRACEFUL_CANCEL_TIMEOUT_MS = 10000;
 
 // ---------------------------------------------------------------------------------------------
 // Shared helpers
@@ -1307,44 +1306,12 @@ export function resolveTicketJob(workspaceRoot, reference) {
   return syncTicket(workspaceRoot, ticket).activeJobId ?? null;
 }
 
-/**
- * Stop a control-channel worker cleanly: interrupt the live turn through the worker so partial
- * evidence is recorded, then terminate the verified process tree only if it does not exit.
- */
-export async function cancelControlledJob(workspaceRoot, job, { timeoutMs = GRACEFUL_CANCEL_TIMEOUT_MS } = {}) {
-  const messageId = sendControlMessage(workspaceRoot, job.id, { type: "interrupt" });
-  const isActive = () => ACTIVE_JOB_STATUSES.has(readStoredJob(workspaceRoot, job.id)?.status);
-  const ack = await waitForControlAck(workspaceRoot, job.id, messageId, { timeoutMs, isJobActive: isActive });
-  const deadline = Date.now() + timeoutMs;
-  while (isActive() && Date.now() < deadline) {
-    await sleep(200);
+/** Bring a ticket's own record in line after its job was cancelled. */
+export function syncCancelledTicket(workspaceRoot, ticketId) {
+  const ticket = ticketId ? readTicket(workspaceRoot, ticketId) : null;
+  if (ticket) {
+    syncTicket(workspaceRoot, ticket);
   }
-  let terminated = null;
-  if (isActive()) {
-    const stored = readStoredJob(workspaceRoot, job.id) ?? job;
-    terminated = terminateRecordedProcessTree(stored.pid ?? Number.NaN, stored.pidMarker ?? null, { commandHint: stored.pidCommandHint ?? null });
-    withStateLock(workspaceRoot, () => {
-      const current = readStoredJob(workspaceRoot, job.id) ?? stored;
-      if (ACTIVE_JOB_STATUSES.has(current.status)) {
-        const completedAt = nowIso();
-        writeJobFile(workspaceRoot, job.id, { ...current, status: "cancelled", phase: "cancelled", pid: null, completedAt, errorMessage: "Cancelled by user." });
-        upsertJob(workspaceRoot, { id: job.id, status: "cancelled", phase: "cancelled", pid: null, completedAt, errorMessage: "Cancelled by user." });
-      }
-    });
-  }
-  appendLogLine(job.logFile, "Cancelled by user.");
-  if (job.ticketId) {
-    const ticket = readTicket(workspaceRoot, job.ticketId);
-    if (ticket) {
-      syncTicket(workspaceRoot, ticket);
-    }
-  }
-  return {
-    turnInterruptAttempted: true,
-    turnInterrupted: ack?.status === "delivered",
-    interruptDetail: ack?.detail ?? null,
-    forcedTermination: Boolean(terminated?.delivered)
-  };
 }
 
 /** Finished ticket turns from this session that nothing has surfaced to Claude yet. */

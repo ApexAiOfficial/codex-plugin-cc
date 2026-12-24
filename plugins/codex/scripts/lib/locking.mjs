@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
 
-import { getProcessStartMarker } from "./process.mjs";
+import { getProcessStartMarker, isRecycledPid } from "./process.mjs";
 
 const DEFAULT_LOCK_TIMEOUT_MS = 15000;
 // Only for a lock whose owner record is unreadable (the holder died between create and write).
@@ -56,8 +56,7 @@ function lockIsStale(lockPath, staleMs) {
       return true;
     }
     // Alive: stale only if that pid now belongs to a different process incarnation.
-    const marker = owner.marker ? getProcessStartMarker(owner.pid) : null;
-    return Boolean(owner.marker && marker && marker !== owner.marker);
+    return isRecycledPid(owner.pid, owner.marker);
   }
   // No readable owner: the holder is between create and write, or died there; only age decides.
   return Date.now() - stat.mtimeMs > staleMs;
@@ -86,8 +85,7 @@ function recoverStaleLock(lockPath, staleMs) {
       // a reboot). Recovery is synchronous, so a gate carrying this process's own pid is never a live
       // concurrent holder. An unreadable current marker proves nothing, so it never counts as recycled.
       const alive = isPidAlive(holder.pid);
-      const currentMarker = alive && holder.marker ? getProcessStartMarker(holder.pid) : null;
-      const recycled = holder.pid === process.pid || Boolean(currentMarker && currentMarker !== holder.marker);
+      const recycled = holder.pid === process.pid || (alive && isRecycledPid(holder.pid, holder.marker));
       if (!alive || recycled) {
         throw new Error(
           `Lock recovery gate ${gate} was abandoned by ${alive ? "an earlier process with" : "dead"} pid ${holder.pid}; remove it once no Codex companion process is running.`

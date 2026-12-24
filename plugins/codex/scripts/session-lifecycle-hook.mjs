@@ -10,6 +10,7 @@ import { writeFileAtomic } from "./lib/locking.mjs";
 import { stopRecordedProcessTree } from "./lib/process.mjs";
 import { BROKER_ENDPOINT_ENV } from "./lib/app-server.mjs";
 import {
+  brokerCommandHint,
   clearBrokerSessionFile,
   clearBrokerUses,
   listBrokerUseStateFiles,
@@ -176,10 +177,11 @@ async function endBroker(stateFile, useEnvFallback) {
     // its app-server) only if the pid is still that broker. All of this fits the hook's 5 s.
     stop: (target) =>
       stopRecordedProcessTree(target, pidMarker, {
-        commandHint: "app-server-broker.mjs",
+        commandHint: brokerCommandHint(brokerSession),
         waitFirstMs: shutdownAccepted ? 1000 : 0,
         graceMs: 1500,
-        killWaitMs: 500
+        killWaitMs: 500,
+        descendantGraceMs: 200
       })
   });
   if (!teardown.removed) {

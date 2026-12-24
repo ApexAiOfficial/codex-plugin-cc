@@ -134,6 +134,9 @@ function pushJobDetails(lines, job, options = {}) {
   if (job.phase) {
     lines.push(`  Phase: ${job.phase}`);
   }
+  if (job.cancelRequestedAt && (job.status === "queued" || job.status === "running")) {
+    lines.push(`  Cancel requested, not confirmed${job.cancelProblem?.detail ? `: ${job.cancelProblem.detail}` : ""}`);
+  }
   if (options.showElapsed && job.elapsed) {
     lines.push(`  Elapsed: ${job.elapsed}`);
   }
@@ -508,14 +511,21 @@ export function renderStoredJobResult(job, storedJob) {
   return `${lines.join("\n").trimEnd()}\n`;
 }
 
-export function renderCancelReport(job) {
-  const lines = [
-    "# Codex Cancel",
-    "",
-    `Cancelled ${job.id}.`,
-    ""
-  ];
-
+export function renderCancelReport({ job, confirmed, alreadyFinished = false, detail = null, pidReused = false }) {
+  const lines = ["# Codex Cancel", ""];
+  if (!confirmed) {
+    lines.push(`Not cancelled yet: ${job.id} could not be confirmed as stopped.`, "", `- Reason: ${detail}.`);
+    lines.push(`- The job stays ${job.status}. Run \`/codex:cancel ${job.id}\` again, or look at that process yourself.`);
+  } else if (alreadyFinished) {
+    lines.push(`Nothing to cancel: ${job.id} had already ended (${job.status}).`, "");
+  } else if (job.status !== "cancelled") {
+    lines.push(`Not cancelled: ${job.id} ended by itself first (${job.status}).`, "", `- Its result: \`/codex:result ${job.id}\``);
+  } else {
+    lines.push(`Cancelled ${job.id}.`, "");
+  }
+  if (pidReused) {
+    lines.push("- Its own process had already ended. Another program has that pid now and was left alone.");
+  }
   if (job.title) {
     lines.push(`- Title: ${job.title}`);
   }

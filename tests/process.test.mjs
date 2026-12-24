@@ -90,6 +90,7 @@ test("a failed Windows taskkill is reported, not mistaken for a stopped process"
       terminateProcessTree(1234, {
         platform: "win32",
         env: {},
+        isAliveImpl: () => true,
         runCommandImpl: (command, args) => ({ command, args, status: 1, signal: null, stdout: "", stderr: "ERROR: Access is denied.", error: null })
       }),
     /Access is denied/
@@ -179,8 +180,8 @@ test("listDescendantProcesses reads the whole table with start times from one ps
     };
   };
   assert.deepEqual(listDescendantProcesses(100, { platform: "darwin", runCommandImpl }), [
-    { pid: 200, marker: "ps:Fri Dec  4 15:10:06 2026" },
-    { pid: 300, marker: "ps:Fri Dec  4 15:10:07 2026" }
+    { pid: 200, marker: "ps-utc:Fri Dec  4 15:10:06 2026" },
+    { pid: 300, marker: "ps-utc:Fri Dec  4 15:10:07 2026" }
   ]);
   assert.deepEqual(calls, ["ps -A -o pid=,ppid=,lstart="]);
 });
@@ -219,7 +220,7 @@ test("stopListedProcesses escalates to SIGKILL and never signals a different inc
     { pid: process.pid, marker: "not-this-incarnation" }
   ];
   const outcome = await stopListedProcesses(listed, { graceMs: 300, killImpl });
-  assert.deepEqual(outcome, { terminated: 1, killed: 1 });
+  assert.deepEqual(outcome, { terminated: 1, killed: 1, remaining: 0 });
   assert.deepEqual(signals, [
     [stubborn.pid, "SIGTERM"],
     [stubborn.pid, "SIGKILL"]

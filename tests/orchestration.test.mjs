@@ -224,12 +224,12 @@ test("jobs whose worker died are reconciled as worker-lost instead of running fo
 });
 
 test("process identity rejects a recycled pid", async () => {
-  const { getProcessStartMarker, isSameProcess, terminateRecordedProcessTree } = await import("../plugins/codex/scripts/lib/process.mjs");
+  const { getProcessStartMarker, isSameProcess, stopRecordedProcessTree } = await import("../plugins/codex/scripts/lib/process.mjs");
   const marker = getProcessStartMarker(process.pid);
   assert.equal(isSameProcess(process.pid, marker), true);
   if (marker) {
     assert.equal(isSameProcess(process.pid, `${marker}-different`), false);
-    assert.equal(terminateRecordedProcessTree(process.pid, `${marker}-different`).attempted, false);
+    assert.deepEqual(await stopRecordedProcessTree(process.pid, `${marker}-different`), { stopped: true, reason: "pid-reused" });
   }
 });
 
@@ -901,12 +901,12 @@ test("a lock whose owner is alive is never broken on age alone", async (t) => {
 });
 
 test("unverifiable process identity fails closed for kills and open for liveness", async (t) => {
-  const { probeProcessIdentity, terminateRecordedProcessTree } = await import("../plugins/codex/scripts/lib/process.mjs");
+  const { probeProcessIdentity, stopRecordedProcessTree } = await import("../plugins/codex/scripts/lib/process.mjs");
   const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", "codex-probe-hint"], { stdio: "ignore" });
   t.after(() => child.kill("SIGKILL"));
   await waitFor(() => fs.existsSync(`/proc/${child.pid}`) || process.platform !== "linux");
   assert.equal(probeProcessIdentity(child.pid, null), "unknown");
-  assert.equal(terminateRecordedProcessTree(child.pid, null).attempted, false);
+  assert.deepEqual(await stopRecordedProcessTree(child.pid, null), { stopped: false, reason: "identity-unknown" });
   assert.equal(probeProcessIdentity(child.pid, null, { commandHint: "some-other-worker" }), process.platform === "linux" ? "different" : probeProcessIdentity(child.pid, null, { commandHint: "some-other-worker" }));
   if (process.platform === "linux") {
     assert.equal(probeProcessIdentity(child.pid, null, { commandHint: "codex-probe-hint" }), "same");

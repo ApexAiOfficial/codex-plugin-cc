@@ -14,6 +14,7 @@ const STREAMING_METHODS = new Set(["turn/start", "review/start", "thread/compact
 // Requests that subscribe the shared upstream connection to a thread (by params or result).
 const THREAD_CLAIMING_METHODS = new Set(["thread/start", "thread/resume", "thread/fork", "turn/start", "review/start", "thread/compact/start"]);
 const UNSUBSCRIBE_WAIT_MS = 5000;
+const ORPHAN_INTERRUPT_MS = 10000;
 // A broker with no clients for this long exits on its own, so a Claude session that ended without
 // SessionEnd (crash, killed terminal) cannot leave it running forever.
 const IDLE_EXIT_ENV = "CODEX_COMPANION_BROKER_IDLE_MS";
@@ -106,6 +107,10 @@ async function main() {
   // Threads started with no owner left (a subagent whose parent's clients all disconnected). Their
   // notifications go to no one: a client streaming its own turn would count them as its subagents.
   const orphanThreads = new Set();
+  // The turn running on each thread, and the last one that ended there (its turn/completed can be
+  // handled before the answer that names the turn).
+  const activeTurns = new Map();
+  const endedTurns = new Map();
   // Sockets with a request awaiting the app-server's answer.
   const requestsInFlight = new Set();
 
@@ -124,12 +129,41 @@ async function main() {
     threadOwners.get(threadId).add(socket);
   }
 
+  function noteTurnStarted(threadId, turnId) {
+    if (threadId && turnId && endedTurns.get(threadId) !== turnId) {
+      activeTurns.set(threadId, turnId);
+    }
+  }
+
+  /**
+   * Interrupt the turn of a thread nobody owns any more: its client was killed or cancelled, so no
+   * one would get the result, and a turn that may write must not go on unseen.
+   */
+  async function interruptOrphanTurn(threadId) {
+    const turnId = activeTurns.get(threadId);
+    if (!turnId) {
+      return;
+    }
+    try {
+      await appClient.request("turn/interrupt", { threadId, turnId }, { timeoutMs: ORPHAN_INTERRUPT_MS });
+    } catch (error) {
+      process.stderr.write(`[broker] turn/interrupt ${turnId} on ${threadId} failed: ${error.message}\n`);
+    }
+  }
+
   function unsubscribeWhenUnowned(threadId) {
+    const unowned = () => !terminating && !threadOwners.get(threadId)?.size;
     const run = async () => {
-      if (terminating || threadOwners.get(threadId)?.size) {
+      if (!unowned()) {
+        return;
+      }
+      await interruptOrphanTurn(threadId);
+      if (!unowned()) {
         return;
       }
       threadOwners.delete(threadId);
+      activeTurns.delete(threadId);
+      endedTurns.delete(threadId);
       try {
         await appClient.request("thread/unsubscribe", { threadId }, { timeoutMs: 30000 });
         // Nothing more arrives for an unsubscribed thread; keep the orphan marker only on failure.
@@ -155,6 +189,8 @@ async function main() {
       const owners = threadOwners.get(threadId);
       owners?.delete(socket);
       if (!owners || owners.size === 0) {
+        // What it still sends goes to no one, least of all to the next client that streams.
+        orphanThreads.add(threadId);
         unsubscribeWhenUnowned(threadId);
       }
     }
@@ -190,6 +226,12 @@ async function main() {
   }
 
   function routeNotification(message) {
+    if (message.method === "turn/started") {
+      noteTurnStarted(message.params?.threadId, message.params?.turn?.id);
+    } else if (message.method === "turn/completed" && message.params?.threadId) {
+      endedTurns.set(message.params.threadId, message.params.turn?.id);
+      activeTurns.delete(message.params.threadId);
+    }
     const target = activeRequestSocket ?? activeStreamSocket;
     if (message.method === "thread/started" && message.params?.thread?.id) {
       const threadId = message.params.thread.id;
@@ -372,6 +414,9 @@ async function main() {
           requestsInFlight.delete(socket);
           if (claims) {
             const threadIds = threadIdsFromResult(message.method, message.params ?? {}, result);
+            if (isStreaming) {
+              noteTurnStarted(result?.reviewThreadId ?? message.params?.threadId, result?.turn?.id);
+            }
             if (socket.destroyed) {
               // The requester left before the answer (a slow thread/resume, #706). Its close handler
               // already ran, and a closed socket can own nothing, so release what the request just

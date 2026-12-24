@@ -47,7 +47,7 @@ import { readJsonFile } from "./fs.mjs";
 import { BROKER_BUSY_RPC_CODE, BROKER_ENDPOINT_ENV, CodexAppServerClient, resolveCodexBinary } from "./app-server.mjs";
 import { loadBrokerSession } from "./broker-lifecycle.mjs";
 import { requestAccountRateLimits, settleAccountRead } from "./capacity.mjs";
-import { binaryAvailable } from "./process.mjs";
+import { binaryAvailable, getProcessStartMarker } from "./process.mjs";
 
 const SERVICE_NAME = "claude_code_codex_plugin";
 const TASK_THREAD_PREFIX = "Codex Companion Task";
@@ -1110,46 +1110,65 @@ export async function getCodexAuthStatus(cwd, options = {}) {
   }
 }
 
-export async function interruptAppServerTurn(cwd, { threadId, turnId }) {
-  if (!threadId || !turnId) {
-    return {
-      attempted: false,
-      interrupted: false,
-      transport: null,
-      detail: "missing threadId or turnId"
-    };
-  }
+// Codex's answers that prove a turn is not running on the app-server that was asked.
+const TURN_NOT_RUNNING = /no active turn|expected active turn id|thread not (?:found|loaded)/i;
+const BROKER_GONE_CODES = new Set(["ENOENT", "ECONNREFUSED"]);
+const END_TURN_POLL_MS = 200;
 
-  const availability = getCodexAvailability(cwd);
-  if (!availability.available) {
-    return {
-      attempted: false,
-      interrupted: false,
-      transport: null,
-      detail: availability.detail
-    };
+/**
+ * End a job's turn on the workspace's shared broker. `interrupted` says that this call ended it,
+ * `ended` that it is proven not to run (any more): Codex answers turn/interrupt only after the turn
+ * has ended, and refuses it when no such turn is active. Without a recorded turn id (the job stopped
+ * before Codex answered) the thread's own status is the proof; the broker interrupts a turn whose
+ * client is gone.
+ */
+export async function endSharedTurn(cwd, { threadId = null, turnId = null }, { timeoutMs = 8000 } = {}) {
+  const outcome = (ended, interrupted, detail) => ({ attempted: Boolean(threadId), ended, interrupted, detail });
+  const brokerEndpoint = process.env[BROKER_ENDPOINT_ENV] ?? loadBrokerSession(cwd)?.endpoint ?? null;
+  if (!threadId || !brokerEndpoint) {
+    return { ...outcome(true, false, threadId ? "no shared Codex runtime is running" : "no Codex thread was started"), attempted: false };
   }
-
+  const deadline = Date.now() + timeoutMs;
   let client = null;
+  let detail = "no answer";
   try {
-    client = await CodexAppServerClient.connect(cwd, { reuseExistingBroker: true });
-    await client.request("turn/interrupt", { threadId, turnId });
-    return {
-      attempted: true,
-      interrupted: true,
-      transport: client.transport,
-      detail: `Interrupted ${turnId} on ${threadId}.`
-    };
+    client = await CodexAppServerClient.connect(cwd, { brokerEndpoint });
+    while (Date.now() < deadline) {
+      const options = { timeoutMs: Math.max(1, deadline - Date.now()) };
+      try {
+        if (turnId) {
+          await client.request("turn/interrupt", { threadId, turnId }, options);
+          return outcome(true, true, `Interrupted ${turnId} on ${threadId}.`);
+        }
+        const { thread } = await client.request("thread/read", { threadId }, options);
+        if (thread?.status?.type !== "active") {
+          return outcome(true, false, `Thread ${threadId} is not active.`);
+        }
+        detail = `thread ${threadId} is still active`;
+      } catch (error) {
+        detail = error instanceof Error ? error.message : String(error);
+        if (TURN_NOT_RUNNING.test(detail)) {
+          return outcome(true, false, detail);
+        }
+        if (error?.rpcCode !== BROKER_BUSY_RPC_CODE) {
+          return outcome(false, false, detail);
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, END_TURN_POLL_MS));
+    }
+    return outcome(false, false, detail);
   } catch (error) {
-    return {
-      attempted: true,
-      interrupted: false,
-      transport: client?.transport ?? null,
-      detail: error instanceof Error ? error.message : String(error)
-    };
+    // A broker that is gone took its app-server, and so the turn, with it.
+    return outcome(BROKER_GONE_CODES.has(error?.code), false, error instanceof Error ? error.message : String(error));
   } finally {
     await client?.close().catch(() => {});
   }
+}
+
+/** Tell the job which app-server runs it: its own (which cancel must see end), or the shared one. */
+function reportAppServer(onProgress, client) {
+  const pid = client.transport === "direct" ? (client.proc?.pid ?? null) : null;
+  onProgress?.({ message: "", appServer: { pid, marker: getProcessStartMarker(pid) } });
 }
 
 export async function runAppServerReview(cwd, options = {}) {
@@ -1159,6 +1178,7 @@ export async function runAppServerReview(cwd, options = {}) {
   }
 
   return withAppServer(cwd, async (client) => {
+    reportAppServer(options.onProgress, client);
     emitProgress(options.onProgress, "Starting Codex review thread.", "starting");
     const thread = await startThread(client, cwd, {
       model: options.model,
@@ -1257,6 +1277,7 @@ export async function runAppServerTurn(cwd, options = {}) {
   }
 
   return withAppServer(cwd, async (client) => {
+    reportAppServer(options.onProgress, client);
     let threadId;
     let threadResponse;
 
