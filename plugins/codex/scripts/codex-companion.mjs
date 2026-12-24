@@ -226,6 +226,13 @@ function missingReviewText(reviewText) {
   return text === CODEX_EMPTY_REVIEW ? `Codex ended the review without a result: "${CODEX_EMPTY_REVIEW}"` : null;
 }
 
+/** What to say about a task whose turn ended normally, but without the answer that ends it. */
+function missingAnswer(lastMessage) {
+  return lastMessage.trim()
+    ? "Codex ended the task without a final answer. Its last message was only a progress note."
+    : "Codex ended the task without a final answer.";
+}
+
 async function buildSetupReport(cwd, actionsTaken = []) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   const nodeStatus = binaryAvailable("node", ["--version"], { cwd });
@@ -585,10 +592,12 @@ async function executeTaskRun(request) {
 
   const rawOutput = typeof result.finalMessage === "string" ? result.finalMessage : "";
   const failureMessage = resultFailureMessage(result);
+  const noAnswer = result.status === 0 && !result.answered && !interrupted ? missingAnswer(rawOutput) : null;
   const rendered = renderTaskResult(
     {
       rawOutput,
       failureMessage,
+      noAnswer,
       reasoningSummary: result.reasoningSummary
     },
     {
@@ -602,18 +611,21 @@ async function executeTaskRun(request) {
     threadId: result.threadId,
     rawOutput,
     touchedFiles: result.touchedFiles,
-    reasoningSummary: result.reasoningSummary
+    reasoningSummary: result.reasoningSummary,
+    failureKind: noAnswer ? "no-final-answer" : null,
+    errorMessage: noAnswer ?? (result.status === 0 ? null : executionErrorMessage(result, failureMessage, `${taskMetadata.title} failed.`))
   };
 
   return {
-    exitStatus: result.status,
+    exitStatus: noAnswer ? 1 : result.status,
     statusOverride: interrupted ? "cancelled" : undefined,
     threadId: result.threadId,
     turnId: result.turnId,
     payload,
     rendered,
-    summary: executionSummary(result.status, rawOutput, failureMessage, `${taskMetadata.title} finished.`),
-    errorMessage: executionErrorMessage(result, failureMessage, `${taskMetadata.title} failed.`),
+    summary: noAnswer ? shorten(noAnswer) : executionSummary(result.status, rawOutput, failureMessage, `${taskMetadata.title} finished.`),
+    errorMessage: noAnswer ?? executionErrorMessage(result, failureMessage, `${taskMetadata.title} failed.`),
+    failureKind: payload.failureKind ?? undefined,
     jobTitle: taskMetadata.title,
     jobClass: "task",
     write: Boolean(request.write)

@@ -97,6 +97,17 @@ function parseStopReviewOutput(rawOutput) {
   };
 }
 
+/** Why the review task failed: its own message when it printed its JSON result, else its raw output. */
+function failedTaskDetail({ stdout, stderr }) {
+  let message = null;
+  try {
+    message = JSON.parse(stdout)?.errorMessage;
+  } catch {
+    // It failed before it had a result.
+  }
+  return String(message || stderr || stdout || "").trim();
+}
+
 function runStopReview(cwd, input = {}) {
   const scriptPath = path.join(SCRIPT_DIR, "codex-companion.mjs");
   const prompt = buildStopReviewPrompt(input);
@@ -120,7 +131,7 @@ function runStopReview(cwd, input = {}) {
   }
 
   if (result.status !== 0) {
-    const detail = String(result.stderr || result.stdout || "").trim();
+    const detail = failedTaskDetail(result);
     return {
       ok: false,
       reason: detail

@@ -331,10 +331,12 @@ export function renderNativeReviewResult(result, meta) {
 export function renderTaskResult(parsedResult, meta) {
   const rawOutput = typeof parsedResult?.rawOutput === "string" ? parsedResult.rawOutput : "";
   if (rawOutput) {
-    return rawOutput.endsWith("\n") ? rawOutput : `${rawOutput}\n`;
+    // The note comes first: a progress note alone could be taken for the result.
+    const note = parsedResult.noAnswer ? `${parsedResult.noAnswer}\n\n` : "";
+    return `${note}${rawOutput}${rawOutput.endsWith("\n") ? "" : "\n"}`;
   }
 
-  const message = String(parsedResult?.failureMessage ?? "").trim() || "Codex did not return a final message.";
+  const message = String(parsedResult?.failureMessage ?? "").trim() || parsedResult?.noAnswer || "Codex did not return a final message.";
   return `${message}\n`;
 }
 
