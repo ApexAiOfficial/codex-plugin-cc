@@ -585,9 +585,12 @@ test("ending a turn on a runtime that never answers is bounded, and leaves nothi
   t.after(() => child.kill("SIGKILL"));
   let output = "";
   child.stdout.on("data", (chunk) => (output += chunk));
-  await new Promise((resolve) => child.once("close", resolve));
+  const limit = setTimeout(() => child.kill("SIGKILL"), 15000);
+  const signal = await new Promise((resolve) => child.once("close", (_code, killedBy) => resolve(killedBy)));
+  clearTimeout(limit);
+  assert.equal(signal, null, "it exits by itself, far sooner than the two-minute RPC timeout");
   assert.equal(JSON.parse(output).ended, false);
-  assert.ok(Date.now() - started < 8000, "far less than the two-minute RPC timeout");
+  assert.ok(Date.now() - started < 8000, "the answer comes within its own limits");
 });
 
 test("a turn that has ended is not interrupted when its client leaves", (t) =>

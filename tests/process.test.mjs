@@ -359,6 +359,21 @@ test("past the caller's deadline a Windows process is not looked up, and stays u
   assert.equal(probeProcessIdentity(process.pid, marker, { ...options, deadline: Date.now() + 5000 }), "same");
 });
 
+test("a Windows look-up waits out a slow first PowerShell start, but never past the caller's deadline", () => {
+  const timeoutFor = (extra) => {
+    let timeout = 0;
+    const runCommandImpl = (command, args, given) => {
+      timeout = given.timeout;
+      return { command, args, status: 0, signal: null, stdout: "", stderr: "", error: null };
+    };
+    probeProcessIdentity(process.pid, `seen:${Date.now()}`, { platform: "win32", runCommandImpl, ...extra });
+    return timeout;
+  };
+  assert.equal(timeoutFor({}), 10000);
+  const limited = timeoutFor({ deadline: Date.now() + 3000 });
+  assert.ok(limited > 2000 && limited <= 3000, `${limited} ms`);
+});
+
 test("without its tree a process is stopped alone, on Windows and elsewhere", () => {
   const windows = fakeWindows();
   terminateProcessTree(1234, { ...windows.options, tree: false });

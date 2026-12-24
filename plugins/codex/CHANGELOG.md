@@ -8,7 +8,7 @@
   - A process that cannot be verified counts as "may still run", never as gone. That holds for every later status call as well.
   - A shared runtime that accepts connections but never answers no longer keeps cancel waiting for minutes: the answer comes in about 15 seconds, and the command exits.
 - **Fix: a process is stopped only if it is verified to be the recorded one, on every platform.**
-  - Windows: the check uses the process's creation time and command line, read through PowerShell (upstream #743). If PowerShell gives no answer, the process is left alone.
+  - Windows: the check uses the process's creation time and command line, read through PowerShell (upstream #743). If PowerShell gives no answer within 10 seconds, the process is left alone.
   - macOS: start times are compared in UTC and in one language. Before, a change of time zone made a job's own process look like another one.
   - When another program has the job's old pid, cancel leaves it alone, says so, and records the job as cancelled. It used to say "No job found".
   - SessionEnd recognizes a broker by its endpoint, no longer by the script name that every broker shares, so it cannot stop another workspace's broker.

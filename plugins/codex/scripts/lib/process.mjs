@@ -9,9 +9,10 @@ import process from "node:process";
 const STOP_GRACE_MS = 2000;
 const STOP_KILL_WAIT_MS = 1000;
 const STOP_POLL_MS = 50;
-// One PowerShell query for a process's creation time and command line. It can take seconds on a busy
-// machine; past this the identity is unknown, and nothing is signalled.
-const WINDOWS_QUERY_MS = 4000;
+// One PowerShell query for a process's creation time and command line. The first PowerShell start on
+// a slow or busy machine can take more than four seconds (measured on a CI runner); past this limit
+// the identity is unknown, and nothing is signalled. A hook with less time passes its own deadline.
+const WINDOWS_QUERY_MS = 10000;
 const TASKKILL_MS = 10000;
 // With less time than this left before a caller's deadline, a PowerShell query is not even started.
 const WINDOWS_QUERY_MIN_MS = 500;
