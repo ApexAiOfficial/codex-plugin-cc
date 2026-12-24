@@ -104,12 +104,30 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       const record = threads.get(p.threadId) || { status: "notLoaded", turns: [] };
       return send({ id: message.id, result: { thread: thread(p.threadId, { status: { type: record.status }, turns: p.includeTurns ? record.turns : [] }) } });
     }
+    case "turn/interrupt": {
+      // As Codex 0.157.1 does: the answer comes once the turn has ended, and a turn that is not
+      // running is an error.
+      const record = threads.get(p.threadId);
+      if (!record) return send({ id: message.id, error: { code: -32600, message: "thread not found: " + p.threadId } });
+      if (record.status !== "active") return send({ id: message.id, error: { code: -32600, message: "no active turn to interrupt" } });
+      if (MODE === "interrupt-fails") return send({ id: message.id, error: { code: -32603, message: "internal error" } });
+      record.status = "idle";
+      clearInterval(record.chatter);
+      record.turns.push(turn(p.turnId, "interrupted"));
+      send({ method: "turn/completed", params: { threadId: p.threadId, turn: turn(p.turnId, "interrupted") } });
+      return send({ id: message.id, result: {} });
+    }
     case "turn/start": {
       const threadId = p.threadId;
       const turnId = "turn_" + nextTurn++;
       const record = threads.get(threadId) || { status: "idle", turns: [] };
       threads.set(threadId, record);
       record.status = "active";
+      if (MODE === "slow-turn-start") {
+        // The turn runs, but its answer arrives late: its client may have left by then.
+        setTimeout(() => send({ id: message.id, result: { turn: turn(turnId) } }), 600);
+        return;
+      }
       send({ id: message.id, result: { turn: turn(turnId) } });
       send({ method: "turn/started", params: { threadId, turn: turn(turnId) } });
       if (MODE === "subagent" || MODE === "subagent-late") {
@@ -150,7 +168,12 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
         setTimeout(() => process.exit(3), 150);
         return;
       }
-      if (MODE === "hang-turn") {
+      if (MODE === "hang-turn" || MODE === "interrupt-fails") {
+        return;
+      }
+      if (MODE === "chatty-turn") {
+        // Runs until it is interrupted, and keeps sending events for its thread.
+        record.chatter = setInterval(() => send({ method: "item/started", params: { threadId, turnId, item: { type: "reasoning", id: "r" + turnId } } }), 40);
         return;
       }
       if (MODE === "telemetry") {

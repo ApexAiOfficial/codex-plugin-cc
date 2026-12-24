@@ -1,12 +1,14 @@
 import { endSharedTurn } from "./codex.mjs";
 import { sendControlMessage, waitForControlAck } from "./control-channel.mjs";
 import { readStoredJob } from "./job-control.mjs";
-import { isProcessAlive, stopRecordedProcessTree } from "./process.mjs";
+import { isProcessAlive, probeProcessIdentity, stopRecordedProcessTree } from "./process.mjs";
 import { ACTIVE_JOB_STATUSES, listJobs, upsertJob, withStateLock, writeJobFile } from "./state.mjs";
 import { appendLogLine, finishedJobFields, nowIso, reconcileActiveJobs } from "./tracked-jobs.mjs";
 
 const GRACEFUL_CANCEL_TIMEOUT_MS = 10000;
 const OWN_END_POLL_MS = 200;
+// A worker that did not take the interrupt may just be recording its end; one that hangs never will.
+const UNINTERRUPTED_END_MS = 2000;
 // A private app-server exits by itself once its worker is gone (its stdin closes).
 const APP_SERVER_EXIT_MS = 1500;
 
@@ -34,11 +36,14 @@ function mayHaveLeftovers(job) {
   return job.status === "failed" && job.failureKind === "worker-lost" && Boolean(job.appServerPid || job.threadId);
 }
 
+/** False once the recorded worker is gone, or its pid belongs to another process: nobody will answer. */
+function workerMayRun(job) {
+  const identity = probeProcessIdentity(job.pid, job.pidMarker ?? null, { commandHint: job.pidCommandHint ?? null });
+  return identity === "same" || identity === "unknown";
+}
+
 async function interruptThroughWorker(workspaceRoot, job, timeoutMs) {
   const working = () => ACTIVE_JOB_STATUSES.has(readStoredJob(workspaceRoot, job.id)?.status) && isProcessAlive(job.pid);
-  if (!working()) {
-    return { attempted: false, interrupted: false, detail: null };
-  }
   const messageId = sendControlMessage(workspaceRoot, job.id, { type: "interrupt" });
   const ack = await waitForControlAck(workspaceRoot, job.id, messageId, { timeoutMs, isJobActive: working });
   return { attempted: true, interrupted: ack?.status === "delivered", detail: ack?.detail ?? null };
@@ -137,9 +142,10 @@ export async function cancelJob(cwd, workspaceRoot, jobId, { gracefulMs = GRACEF
   }
 
   let interrupt = { attempted: false, interrupted: false, detail: null };
-  if (job.control) {
+  const answering = workerMayRun(job);
+  if (job.control && answering) {
     interrupt = await interruptThroughWorker(workspaceRoot, job, gracefulMs);
-  } else if (!job.appServerPid && job.turnId) {
+  } else if (!job.control && !job.appServerPid && job.turnId) {
     interrupt = await endSharedTurn(cwd, job);
   }
   if (interrupt.attempted) {
@@ -148,8 +154,8 @@ export async function cancelJob(cwd, workspaceRoot, jobId, { gracefulMs = GRACEF
       interrupt.interrupted ? `Interrupted Codex turn ${job.turnId ?? ""}.` : `Codex turn interrupt failed${interrupt.detail ? `: ${interrupt.detail}` : "."}`
     );
   }
-  if (job.control || interrupt.interrupted) {
-    await waitForOwnEnd(workspaceRoot, job, gracefulMs);
+  if (answering && interrupt.attempted) {
+    await waitForOwnEnd(workspaceRoot, job, interrupt.interrupted ? gracefulMs : Math.min(gracefulMs, UNINTERRUPTED_END_MS));
   }
 
   const result = { attempted: interrupt.attempted, interrupted: interrupt.interrupted, detail: interrupt.detail };

@@ -1,0 +1,479 @@
+import fs from "node:fs";
+import path from "node:path";
+import process from "node:process";
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+import { initGitRepo, makeTempDir } from "./helpers.mjs";
+import { installSubstrateFake } from "./substrate-fake.mjs";
+import { loadBrokerSession, sendBrokerShutdown } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
+import { getProcessStartMarker, isProcessAlive } from "../plugins/codex/scripts/lib/process.mjs";
+import { listJobs, resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
+import { reconcileActiveJobs, writeQueuedJob } from "../plugins/codex/scripts/lib/tracked-jobs.mjs";
+
+const SCRIPTS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "plugins", "codex", "scripts");
+const SCRIPT = path.join(SCRIPTS, "codex-companion.mjs");
+const STOP_HOOK = path.join(SCRIPTS, "stop-review-gate-hook.mjs");
+
+// Cancel says "cancelled" only once the work has ended, and stops only what is verified to be the
+// job's own. Cross-checked against upstream reports openai/codex-plugin-cc #219, #222, #228, #423,
+// #432, #515, #634, #639, #647, #699, #708, #743, #786 and #881.
+
+const binDir = makeTempDir();
+const fake = installSubstrateFake(binDir);
+
+const IDLE = "process.stdout.write('ready\\n'); setInterval(() => {}, 1000);";
+// A start marker that no live process has: what the record of a process looks like whose pid was reused.
+const OTHER_INCARNATION = process.platform === "linux" ? "linux:1" : "ps-utc:Thu Jan  1 00:00:00 1970";
+const unixOnly = { skip: process.platform === "win32" };
+
+function repo() {
+  const dir = makeTempDir();
+  initGitRepo(dir);
+  return dir;
+}
+
+function env(mode = "normal", extra = {}) {
+  return { ...process.env, PATH: `${binDir}${path.delimiter}${process.env.PATH}`, FAKE_SUBSTRATE_MODE: mode, ...extra };
+}
+
+async function waitFor(predicate, { timeoutMs = 10000, intervalMs = 50 } = {}) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const value = await predicate();
+    if (value) {
+      return value;
+    }
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
+  throw new Error("Timed out waiting for condition.");
+}
+
+/** Run a script without blocking this process, which must go on reaping the children it spawned. */
+function runScript(script, args, { cwd, env: scriptEnv = env(), input = "" }) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [script, ...args], { cwd, env: scriptEnv, stdio: ["pipe", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => (stdout += chunk));
+    child.stderr.on("data", (chunk) => (stderr += chunk));
+    child.on("close", (status) => resolve({ status, stdout, stderr }));
+    child.stdin.end(input);
+  });
+}
+
+const companion = (args, options) => runScript(SCRIPT, args, options);
+
+/** A process of this test, killed when the test ends. `lines` are what it printed first. */
+async function startProcess(t, source, { detached = true, args = [] } = {}) {
+  const child = spawn(process.execPath, ["-e", source, "--", ...args], { detached, stdio: ["ignore", "pipe", "ignore"] });
+  t.after(() => {
+    try {
+      process.kill(child.pid, "SIGKILL");
+    } catch {
+      // Already gone.
+    }
+  });
+  const first = await new Promise((resolve) => child.stdout.once("data", (chunk) => resolve(String(chunk).trim())));
+  return { pid: child.pid, first, marker: getProcessStartMarker(child.pid) };
+}
+
+async function deadProcess() {
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 200)"], { stdio: "ignore" });
+  const marker = getProcessStartMarker(child.pid);
+  await new Promise((resolve) => child.once("exit", resolve));
+  return { pid: child.pid, marker };
+}
+
+/** Record jobs as the companion does: the index, and one file per job. */
+function seedJobs(workspace, ...jobs) {
+  const jobsDir = path.join(resolveStateDir(workspace), "jobs");
+  fs.mkdirSync(jobsDir, { recursive: true });
+  const records = jobs.map((job) => ({
+    status: "running",
+    phase: "running",
+    title: "Codex Task",
+    jobClass: "task",
+    logFile: path.join(jobsDir, `${job.id}.log`),
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    ...job
+  }));
+  for (const record of records) {
+    fs.writeFileSync(record.logFile, "", "utf8");
+    fs.writeFileSync(path.join(jobsDir, `${record.id}.json`), JSON.stringify(record), "utf8");
+  }
+  fs.writeFileSync(path.join(resolveStateDir(workspace), "state.json"), JSON.stringify({ version: 1, config: {}, jobs: records }), "utf8");
+}
+
+/** The job as both places record it; they must agree on everything that decides what cancel may do. */
+function readJob(workspace, id) {
+  const indexed = listJobs(workspace).find((job) => job.id === id);
+  const stored = JSON.parse(fs.readFileSync(path.join(resolveStateDir(workspace), "jobs", `${id}.json`), "utf8"));
+  for (const field of ["status", "phase", "pid", "appServerPid"]) {
+    assert.equal(indexed[field] ?? null, stored[field] ?? null, `the index and the job file agree on ${field}`);
+  }
+  return stored;
+}
+
+function shutDownBrokerAfter(t, dir) {
+  t.after(async () => {
+    const session = loadBrokerSession(dir);
+    if (session?.endpoint) {
+      await sendBrokerShutdown(session.endpoint).catch(() => {});
+    }
+  });
+}
+
+// ------------------------------------------------------------------------------------------
+// Which process is stopped
+
+async function assertStrangerLeftAlone(t, extra) {
+  const dir = repo();
+  const started = Date.now();
+  const stranger = await startProcess(t, IDLE);
+  seedJobs(dir, { id: "task-reused", pid: stranger.pid, pidMarker: OTHER_INCARNATION, ...extra });
+
+  const cancelled = await companion(["cancel", "task-reused"], { cwd: dir });
+
+  assert.equal(isProcessAlive(stranger.pid), true, "the stranger still runs");
+  assert.equal(cancelled.status, 0, cancelled.stderr);
+  assert.match(cancelled.stdout, /Cancelled task-reused\./);
+  assert.match(cancelled.stdout, /Another program has that pid now and was left alone/);
+  const job = readJob(dir, "task-reused");
+  assert.equal(job.status, "cancelled");
+  assert.equal(job.pid, null);
+  assert.ok(Date.now() - started < 8000, "it does not wait for an answer from the stranger");
+}
+
+test("cancel leaves an unrelated live process alone that got a foreground job's pid", (t) => assertStrangerLeftAlone(t, {}));
+
+test("cancel leaves an unrelated live process alone that got a background job's pid", (t) => assertStrangerLeftAlone(t, { control: true }));
+
+test("cancel leaves an unrelated live process alone that got the pid of the job's app-server", async (t) => {
+  const dir = repo();
+  const stranger = await startProcess(t, IDLE);
+  const worker = await deadProcess();
+  seedJobs(dir, {
+    id: "task-server-reused",
+    control: true,
+    pid: worker.pid,
+    pidMarker: worker.marker,
+    appServerPid: stranger.pid,
+    appServerMarker: OTHER_INCARNATION
+  });
+  const cancelled = await companion(["cancel", "task-server-reused"], { cwd: dir });
+  assert.equal(isProcessAlive(stranger.pid), true, "the stranger still runs");
+  assert.equal(cancelled.status, 0, cancelled.stdout);
+  assert.equal(readJob(dir, "task-server-reused").status, "cancelled");
+});
+
+// #786: a foreground command does not lead a process group; "no such group" was taken for "gone".
+test("cancel stops a foreground command that has no process group of its own, and only that process", unixOnly, async (t) => {
+  const dir = repo();
+  // Its child stands for the shared broker, which other sessions use.
+  const foreground = await startProcess(
+    t,
+    `const child = require("node:child_process").spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
+     process.stdout.write(child.pid + "\\n"); setInterval(() => {}, 1000);`,
+    { detached: false }
+  );
+  const brokerPid = Number(foreground.first);
+  t.after(() => process.kill(brokerPid, "SIGKILL"));
+  seedJobs(dir, { id: "task-foreground", pid: foreground.pid, pidMarker: foreground.marker });
+
+  const cancelled = await companion(["cancel", "task-foreground"], { cwd: dir });
+
+  assert.equal(cancelled.status, 0, cancelled.stdout);
+  assert.match(cancelled.stdout, /Cancelled task-foreground\./);
+  assert.equal(isProcessAlive(foreground.pid), false, "cancelled means it has ended");
+  assert.equal(isProcessAlive(brokerPid), true, "the shared broker it started still runs");
+});
+
+test("cancel says cancelled only after a process that ignores SIGTERM is really gone", unixOnly, async (t) => {
+  const dir = repo();
+  const worker = await startProcess(t, `process.on("SIGTERM", () => {}); ${IDLE}`);
+  seedJobs(dir, { id: "task-stubborn", pid: worker.pid, pidMarker: worker.marker });
+  const cancelled = await companion(["cancel", "task-stubborn", "--json"], { cwd: dir });
+  assert.equal(isProcessAlive(worker.pid), false, "it ended before the command said so");
+  assert.equal(cancelled.status, 0, cancelled.stderr);
+  const payload = JSON.parse(cancelled.stdout);
+  assert.equal(payload.status, "cancelled");
+  assert.equal(payload.forcedTermination, true);
+});
+
+test("cancel stops a background worker that hangs, what it started, and its app-server", unixOnly, async (t) => {
+  const dir = repo();
+  const worker = await startProcess(
+    t,
+    `const child = require("node:child_process").spawn(process.execPath, ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"], { stdio: "ignore" });
+     process.stdout.write(child.pid + "\\n"); setInterval(() => {}, 1000);`
+  );
+  const appServer = await startProcess(t, IDLE);
+  seedJobs(dir, {
+    id: "task-tree",
+    control: true,
+    pid: worker.pid,
+    pidMarker: worker.marker,
+    appServerPid: appServer.pid,
+    appServerMarker: appServer.marker
+  });
+  const cancelled = await companion(["cancel", "task-tree"], { cwd: dir });
+  assert.equal(cancelled.status, 0, cancelled.stdout);
+  for (const pid of [worker.pid, Number(worker.first), appServer.pid]) {
+    assert.equal(isProcessAlive(pid), false);
+  }
+  assert.equal(readJob(dir, "task-tree").appServerPid ?? null, null);
+});
+
+// ------------------------------------------------------------------------------------------
+// What is said when the end is not proven
+
+test("a cancel that cannot verify the process changes nothing about it, says so, and can be repeated", async (t) => {
+  const dir = repo();
+  const worker = await startProcess(t, IDLE);
+  seedJobs(dir, { id: "task-unverified", pid: worker.pid, pidMarker: null });
+
+  const refused = await companion(["cancel", "task-unverified"], { cwd: dir });
+  assert.equal(refused.status, 1);
+  assert.match(refused.stdout, /Not cancelled yet: task-unverified/);
+  assert.match(refused.stdout, new RegExp(`pid ${worker.pid} is running, but it could not be verified as its process, so it was left alone`));
+  assert.doesNotMatch(refused.stdout, /^Cancelled/m);
+  assert.equal(isProcessAlive(worker.pid), true);
+  const job = readJob(dir, "task-unverified");
+  assert.equal(job.status, "running");
+  assert.equal(job.pid, worker.pid, "the only handle on that process is kept");
+  assert.ok(job.cancelRequestedAt);
+  assert.equal(job.cancelProblem.reason, "identity-unknown");
+
+  const status = await companion(["status", "task-unverified"], { cwd: dir });
+  assert.match(status.stdout, /Cancel requested, not confirmed: pid \d+ is running/);
+
+  process.kill(worker.pid, "SIGKILL");
+  await waitFor(() => !isProcessAlive(worker.pid));
+  const repeated = await companion(["cancel", "task-unverified"], { cwd: dir });
+  assert.equal(repeated.status, 0, repeated.stdout);
+  assert.match(repeated.stdout, /Cancelled task-unverified\./);
+  assert.equal(readJob(dir, "task-unverified").cancelProblem, null);
+});
+
+test("a process that may not be signalled leaves the job active with the reason", unixOnly, async (t) => {
+  const { cancelJob } = await import("../plugins/codex/scripts/lib/job-cancel.mjs");
+  const dir = repo();
+  const worker = await startProcess(t, IDLE);
+  seedJobs(dir, { id: "task-denied", pid: worker.pid, pidMarker: worker.marker });
+  const outcome = await cancelJob(dir, dir, "task-denied", {
+    stop: {
+      killImpl() {
+        throw Object.assign(new Error("kill EPERM"), { code: "EPERM" });
+      }
+    }
+  });
+  assert.equal(outcome.confirmed, false);
+  assert.equal(outcome.reason, "kill-failed");
+  assert.match(outcome.detail, /could not be stopped: kill EPERM/);
+  assert.equal(readJob(dir, "task-denied").status, "running");
+  assert.equal(readJob(dir, "task-denied").pid, worker.pid);
+});
+
+test("a turn on the shared runtime that Codex does not confirm as ended is not called cancelled", async (t) => {
+  const dir = repo();
+  shutDownBrokerAfter(t, dir);
+  const mode = env("interrupt-fails");
+  const task = companion(["task", "work"], { cwd: dir, env: mode });
+  const job = await waitFor(() => listJobs(dir).find((candidate) => candidate.status === "running" && candidate.turnId), { timeoutMs: 20000 });
+
+  const refused = await companion(["cancel", job.id], { cwd: dir, env: mode });
+  assert.equal(refused.status, 1, refused.stdout);
+  assert.match(refused.stdout, /Not cancelled yet/);
+  assert.match(refused.stdout, new RegExp(`Codex did not confirm that turn ${job.turnId} ended: .*internal error`));
+  assert.equal(readJob(dir, job.id).status, "running");
+  await task;
+  // Its runtime is gone now, and the turn with it.
+  await sendBrokerShutdown(loadBrokerSession(dir).endpoint);
+  const repeated = await companion(["cancel", job.id], { cwd: dir, env: mode });
+  assert.equal(repeated.status, 0, repeated.stdout);
+  assert.equal(readJob(dir, job.id).status, "cancelled");
+});
+
+// ------------------------------------------------------------------------------------------
+// Jobs that have ended, or have not started
+
+test("a finished job is reported with the way it ended, not as unknown", async () => {
+  const dir = repo();
+  seedJobs(dir, { id: "task-finished", status: "completed", phase: "done", pid: null, completedAt: new Date().toISOString() });
+  const outcome = await companion(["cancel", "task-finished"], { cwd: dir });
+  assert.equal(outcome.status, 1);
+  assert.match(outcome.stdout, /Nothing to cancel: task-finished had already ended \(completed\)\./);
+  assert.equal(readJob(dir, "task-finished").status, "completed");
+});
+
+test("a job that completes while the cancel is under way keeps its result and is not called cancelled", async (t) => {
+  const dir = repo();
+  const jobFile = path.join(resolveStateDir(dir), "jobs", "task-racing.json");
+  // A worker whose turn ends on its own just as the interrupt request reaches it.
+  const worker = await startProcess(
+    t,
+    `const fs = require("node:fs");
+     const [jobFile] = process.argv.slice(1).filter((arg) => arg !== "--");
+     process.stdout.write("ready\\n");
+     setInterval(() => {
+       if (!fs.existsSync(jobFile.replace(/\\.json$/, ".inbox.jsonl"))) return;
+       const stateFile = require("node:path").join(jobFile, "..", "..", "state.json");
+       const done = (job) => ({ ...job, status: "completed", phase: "done", pid: null, rendered: "the result" });
+       const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+       fs.writeFileSync(stateFile, JSON.stringify({ ...state, jobs: state.jobs.map(done) }));
+       fs.writeFileSync(jobFile, JSON.stringify(done(JSON.parse(fs.readFileSync(jobFile, "utf8")))));
+       process.exit(0);
+     }, 100);`,
+    { args: [jobFile] }
+  );
+  seedJobs(dir, { id: "task-racing", control: true, pid: worker.pid, pidMarker: worker.marker });
+  const outcome = await companion(["cancel", "task-racing"], { cwd: dir });
+  assert.equal(outcome.status, 0, outcome.stderr);
+  assert.match(outcome.stdout, /Not cancelled: task-racing ended by itself first \(completed\)\./);
+  assert.match(outcome.stdout, /codex:result task-racing/);
+  assert.equal(readJob(dir, "task-racing").rendered, "the result");
+});
+
+test("a job cancelled while it was queued never starts, even when its worker comes up later", async () => {
+  const dir = repo();
+  const job = { id: "task-queued", title: "Codex Task", jobClass: "task", workspaceRoot: dir, createdAt: new Date().toISOString() };
+  const logFile = path.join(resolveStateDir(dir), "jobs", "task-queued.log");
+  fs.mkdirSync(path.dirname(logFile), { recursive: true });
+  writeQueuedJob({ job, request: { cwd: dir, prompt: "work", write: false }, logFile });
+
+  const cancelled = await companion(["cancel", "task-queued"], { cwd: dir });
+  assert.equal(cancelled.status, 0, cancelled.stdout);
+  assert.match(cancelled.stdout, /Cancelled task-queued\./);
+
+  const before = fake.entries().length;
+  const worker = await companion(["task-worker", "--cwd", dir, "--job-id", "task-queued"], { cwd: dir });
+  assert.notEqual(worker.status, 0);
+  assert.match(worker.stderr, /ended before its worker started; not running it/);
+  assert.deepEqual(fake.entries().slice(before).filter((entry) => entry.method === "turn/start"), []);
+  assert.equal(readJob(dir, "task-queued").status, "cancelled");
+});
+
+test("a job id prefix that fits jobs in different states is ambiguous, not silently the active one", async (t) => {
+  const dir = repo();
+  const worker = await startProcess(t, IDLE);
+  seedJobs(
+    dir,
+    { id: "task-ab1", status: "completed", phase: "done", pid: null },
+    { id: "task-ab2", pid: worker.pid, pidMarker: worker.marker }
+  );
+  for (const command of ["cancel", "result"]) {
+    const outcome = await companion([command, "task-ab"], { cwd: dir });
+    assert.equal(outcome.status, 1, command);
+    assert.match(outcome.stderr, /"task-ab" is ambiguous/, command);
+  }
+  assert.equal(isProcessAlive(worker.pid), true);
+  assert.equal(readJob(dir, "task-ab2").status, "running");
+});
+
+// ------------------------------------------------------------------------------------------
+// Workers that died
+
+test("a worker that died during its cancel ends as cancelled", async () => {
+  const dir = repo();
+  const worker = await deadProcess();
+  seedJobs(dir, { id: "task-died", control: true, pid: worker.pid, pidMarker: worker.marker, cancelRequestedAt: new Date().toISOString() });
+  assert.deepEqual(reconcileActiveJobs(dir), ["task-died"]);
+  assert.equal(readJob(dir, "task-died").status, "cancelled");
+});
+
+test("a dead worker whose Codex process still runs is reported with that pid, and cancel stops it", async (t) => {
+  const dir = repo();
+  const worker = await deadProcess();
+  const appServer = await startProcess(t, IDLE);
+  seedJobs(dir, {
+    id: "task-orphan",
+    control: true,
+    pid: worker.pid,
+    pidMarker: worker.marker,
+    appServerPid: appServer.pid,
+    appServerMarker: appServer.marker
+  });
+  reconcileActiveJobs(dir);
+  const lost = readJob(dir, "task-orphan");
+  assert.equal(lost.status, "failed");
+  assert.equal(lost.failureKind, "worker-lost");
+  assert.match(lost.errorMessage, new RegExp(`pid ${appServer.pid}\\) is still running; /codex:cancel task-orphan stops it`));
+  assert.equal(lost.appServerPid, appServer.pid);
+
+  const cancelled = await companion(["cancel", "task-orphan"], { cwd: dir });
+  assert.equal(cancelled.status, 0, cancelled.stdout);
+  assert.equal(isProcessAlive(appServer.pid), false);
+  assert.equal(readJob(dir, "task-orphan").status, "cancelled");
+});
+
+test("a task whose worker died does not block resuming its thread, and the stop hook does not call it running", async (t) => {
+  const dir = repo();
+  shutDownBrokerAfter(t, dir);
+  const seed = async () => {
+    const worker = await deadProcess();
+    seedJobs(dir, { id: "task-lost", pid: worker.pid, pidMarker: worker.marker, threadId: "thr_lost", turnId: "turn_lost" });
+  };
+
+  await seed();
+  const stop = await runScript(STOP_HOOK, [], { cwd: dir, input: JSON.stringify({ cwd: dir }) });
+  assert.equal(stop.status, 0, stop.stderr);
+  assert.doesNotMatch(stop.stderr, /still running/);
+
+  await seed();
+  const candidate = await companion(["task-resume-candidate", "--json"], { cwd: dir });
+  assert.equal(JSON.parse(candidate.stdout).candidate?.threadId, "thr_lost", candidate.stdout);
+
+  await seed();
+  const before = fake.entries().length;
+  const resumed = await companion(["task", "--resume-last", "go on"], { cwd: dir });
+  assert.equal(resumed.status, 0, resumed.stderr);
+  assert.ok(fake.entries().slice(before).some((entry) => entry.method === "thread/resume" && entry.params.threadId === "thr_lost"));
+});
+
+// ------------------------------------------------------------------------------------------
+// The whole path: a real foreground task through the real shared broker
+
+test("cancel ends a foreground task's turn, and the shared runtime it started goes on", async (t) => {
+  const dir = repo();
+  shutDownBrokerAfter(t, dir);
+  const before = fake.entries().length;
+  const task = companion(["task", "work"], { cwd: dir, env: env("hang-turn") });
+  const job = await waitFor(() => listJobs(dir).find((candidate) => candidate.status === "running" && candidate.turnId), { timeoutMs: 20000 });
+  const broker = loadBrokerSession(dir);
+  assert.ok(broker, "the task runs through the shared broker");
+
+  const cancelled = await companion(["cancel", job.id, "--json"], { cwd: dir, env: env("hang-turn") });
+  assert.equal(cancelled.status, 0, cancelled.stdout + cancelled.stderr);
+  const payload = JSON.parse(cancelled.stdout);
+  assert.equal(payload.status, "cancelled");
+  assert.equal(payload.turnInterrupted, true);
+  assert.equal(payload.forcedTermination, false, "the task ended by itself");
+  assert.notEqual((await task).status, 0);
+  const interrupts = fake.entries().slice(before).filter((entry) => entry.method === "turn/interrupt");
+  assert.deepEqual(interrupts.map((entry) => entry.params), [{ threadId: job.threadId, turnId: job.turnId }]);
+  assert.equal(readJob(dir, job.id).status, "cancelled");
+  assert.equal(isProcessAlive(broker.pid), true, "other sessions may be using it");
+});
+
+// #634, #228: the host kills the command (a tool timeout, a closed terminal); its Codex turn went on
+// writing, and nothing recorded it.
+test("a foreground task that is killed takes its Codex turn with it and is not left as running", async (t) => {
+  const dir = repo();
+  shutDownBrokerAfter(t, dir);
+  const before = fake.entries().length;
+  const child = spawn(process.execPath, [SCRIPT, "task", "work"], { cwd: dir, env: env("hang-turn"), stdio: "ignore" });
+  const job = await waitFor(() => listJobs(dir).find((candidate) => candidate.status === "running" && candidate.turnId), { timeoutMs: 20000 });
+  child.kill("SIGKILL");
+  await waitFor(() => fake.entries().slice(before).some((entry) => entry.method === "turn/interrupt" && entry.params.turnId === job.turnId), {
+    timeoutMs: 5000
+  });
+  const status = await companion(["status", job.id, "--json"], { cwd: dir });
+  assert.equal(JSON.parse(status.stdout).job.status, "failed");
+  assert.equal(JSON.parse(status.stdout).job.failureKind, "worker-lost");
+  const cancel = await companion(["cancel", job.id], { cwd: dir, env: env("hang-turn") });
+  assert.match(cancel.stdout, /Nothing to cancel: .* had already ended \(failed\)/);
+});

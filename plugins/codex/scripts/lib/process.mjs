@@ -297,7 +297,7 @@ export function terminateProcessTree(pid, options = {}) {
 
   // Its process group first. A foreground command leads no group of its own (ESRCH for the group says
   // nothing about the process, upstream #786), so then the process itself.
-  for (const [target, method] of tree ? [[-pid, "process-group"], [pid, "process"]] : [[pid, "process"]]) {
+  for (const [target, method] of hasOwnGroup(pid, tree) ? [[-pid, "process-group"], [pid, "process"]] : [[pid, "process"]]) {
     try {
       killImpl(target, "SIGTERM");
       return { attempted: true, delivered: true, method };
@@ -310,6 +310,11 @@ export function terminateProcessTree(pid, options = {}) {
       }
     }
   }
+}
+
+/** In a container a command can be pid 1, and kill(-1) means every process there is, not a group. */
+function hasOwnGroup(pid, tree) {
+  return tree && pid > 1;
 }
 
 function resolveTaskkill(env) {
@@ -340,7 +345,7 @@ async function waitUntilGone(pid, marker, timeoutMs, options) {
 }
 
 function forceKillTree(pid, killImpl, tree = true) {
-  for (const target of tree ? [-pid, pid] : [pid]) {
+  for (const target of hasOwnGroup(pid, tree) ? [-pid, pid] : [pid]) {
     try {
       killImpl(target, "SIGKILL");
       return;
