@@ -68,7 +68,8 @@ import {
   renderJobStatusReport,
   renderSetupReport,
   renderStatusReport,
-  renderTaskResult
+  renderTaskResult,
+  validateReviewResultShape
 } from "./lib/render.mjs";
 
 const ROOT_DIR = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
@@ -211,6 +212,18 @@ function executionErrorMessage(result, failureMessage, fallback) {
 
 function resultFailureMessage(result) {
   return result.error?.message || result.turn?.error?.message || result.stderr || "";
+}
+
+// What Codex itself puts in place of a review its reviewer never delivered.
+const CODEX_EMPTY_REVIEW = "Reviewer failed to output a response.";
+
+/** Why a native review that ended normally still has no verdict, or null when it has its text. */
+function missingReviewText(reviewText) {
+  const text = reviewText.trim();
+  if (!text) {
+    return "Codex ended the review without any review text.";
+  }
+  return text === CODEX_EMPTY_REVIEW ? `Codex ended the review without a result: "${CODEX_EMPTY_REVIEW}"` : null;
 }
 
 async function buildSetupReport(cwd, actionsTaken = []) {
@@ -419,6 +432,10 @@ async function executeReviewRun(request) {
       model: request.model,
       onProgress: request.onProgress
     });
+    const failureMessage = resultFailureMessage(result);
+    // A turn that ended normally is no verdict by itself.
+    const noVerdict = result.status === 0 ? missingReviewText(result.reviewText) : null;
+    const failureKind = noVerdict ? "no-verdict" : null;
     const payload = {
       review: reviewName,
       target,
@@ -429,26 +446,34 @@ async function executeReviewRun(request) {
         stderr: result.stderr,
         stdout: result.reviewText,
         reasoning: result.reasoningSummary
-      }
+      },
+      // The same keys as an adversarial review. Codex's own reviewer answers in text, so `result` is
+      // always null here, and `parseError` says why there is no usable text.
+      format: "text",
+      result: null,
+      rawOutput: result.reviewText,
+      parseError: noVerdict ?? (result.status === 0 ? null : failureMessage || `${reviewName} failed.`),
+      failureKind
     };
     const rendered = renderNativeReviewResult(
       {
         status: result.status,
         stdout: result.reviewText,
-        stderr: result.stderr
+        stderr: result.stderr,
+        noVerdict
       },
       { reviewLabel: reviewName, targetLabel: target.label, reasoningSummary: result.reasoningSummary }
     );
-    const failureMessage = resultFailureMessage(result);
 
     return {
-      exitStatus: result.status,
+      exitStatus: noVerdict ? 1 : result.status,
       threadId: result.threadId,
       turnId: result.turnId,
       payload,
       rendered,
-      summary: executionSummary(result.status, result.reviewText, failureMessage, `${reviewName} completed.`),
-      errorMessage: executionErrorMessage(result, failureMessage, `${reviewName} failed.`),
+      summary: noVerdict ? shorten(noVerdict) : executionSummary(result.status, result.reviewText, failureMessage, `${reviewName} completed.`),
+      errorMessage: noVerdict ?? executionErrorMessage(result, failureMessage, `${reviewName} failed.`),
+      failureKind: failureKind ?? undefined,
       jobTitle: `Codex ${reviewName}`,
       jobClass: "review",
       targetLabel: target.label
@@ -464,11 +489,16 @@ async function executeReviewRun(request) {
     outputSchema: readOutputSchema(REVIEW_SCHEMA),
     onProgress: request.onProgress
   });
-  const parsed = parseStructuredOutput(result.finalMessage, {
-    status: result.status,
-    failureMessage: resultFailureMessage(result)
-  });
   const failureMessage = resultFailureMessage(result);
+  const parsed = parseStructuredOutput(result.finalMessage, { status: result.status, failureMessage });
+  const shapeError = parsed.parseError ? null : validateReviewResultShape(parsed.parsed);
+  const noVerdict =
+    result.status !== 0
+      ? null
+      : parsed.parseError
+        ? `Codex did not return a review verdict: ${parsed.parseError}`
+        : shapeError && `Codex returned no valid review verdict: ${shapeError}`;
+  const failureKind = noVerdict ? "no-verdict" : null;
   const payload = {
     review: reviewName,
     target,
@@ -484,14 +514,16 @@ async function executeReviewRun(request) {
       stdout: result.finalMessage,
       reasoning: result.reasoningSummary
     },
+    format: "json",
     result: parsed.parsed,
     rawOutput: parsed.rawOutput,
-    parseError: parsed.parseError,
-    reasoningSummary: result.reasoningSummary
+    parseError: parsed.parseError ?? shapeError,
+    reasoningSummary: result.reasoningSummary,
+    failureKind
   };
 
   return {
-    exitStatus: result.status,
+    exitStatus: noVerdict ? 1 : result.status,
     threadId: result.threadId,
     turnId: result.turnId,
     payload,
@@ -500,13 +532,11 @@ async function executeReviewRun(request) {
       targetLabel: context.target.label,
       reasoningSummary: result.reasoningSummary
     }),
-    summary: executionSummary(
-      result.status,
-      parsed.parsed?.summary ?? parsed.parseError ?? result.finalMessage,
-      failureMessage,
-      `${reviewName} finished.`
-    ),
-    errorMessage: executionErrorMessage(result, failureMessage, `${reviewName} failed.`),
+    summary: noVerdict
+      ? shorten(noVerdict)
+      : executionSummary(result.status, parsed.parsed?.summary ?? result.finalMessage, failureMessage, `${reviewName} finished.`),
+    errorMessage: noVerdict ?? executionErrorMessage(result, failureMessage, `${reviewName} failed.`),
+    failureKind: failureKind ?? undefined,
     jobTitle: `Codex ${reviewName}`,
     jobClass: "review",
     targetLabel: context.target.label

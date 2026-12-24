@@ -23,6 +23,7 @@
  *   finalTurn: Turn | null,
  *   completed: boolean,
  *   finalAnswerSeen: boolean,
+ *   answered: boolean,
  *   readEnd: (() => Promise<TurnEnd>) | null,
  *   endCheckMs: number,
  *   pendingCollaborations: Set<string>,
@@ -352,6 +353,7 @@ function createTurnCaptureState(threadId, options = {}) {
     finalTurn: null,
     completed: false,
     finalAnswerSeen: false,
+    answered: false,
     readEnd: null,
     endCheckMs: FIRST_END_CHECK_MS,
     pendingCollaborations: new Set(),
@@ -512,6 +514,10 @@ function recordItem(state, item, lifecycle, threadId = null) {
         // A remark after the final answer does not replace it; a second final answer does.
         if (item.phase !== "commentary" || !state.finalAnswerSeen) {
           state.lastAgentMessage = item.text;
+        }
+        // A message without a phase may be the answer (older Codex versions send none).
+        if (lifecycle === "completed" && item.phase !== "commentary") {
+          state.answered = true;
         }
         if (lifecycle === "completed" && item.phase === "final_answer") {
           state.finalAnswerSeen = true;
@@ -1476,6 +1482,7 @@ export async function runAppServerTurn(cwd, options = {}) {
       threadId,
       turnId: turnState.turnId,
       finalMessage: turnState.lastAgentMessage,
+      answered: turnState.answered,
       reasoningSummary: turnState.reasoningSummary,
       turn: turnState.finalTurn,
       error: turnState.error,
@@ -1534,7 +1541,7 @@ export function parseStructuredOutput(rawOutput, fallback = {}) {
   if (!rawOutput) {
     return {
       parsed: null,
-      parseError: fallback.failureMessage ?? "Codex did not return a final structured message.",
+      parseError: fallback.failureMessage || "Codex did not return a final structured message.",
       rawOutput: rawOutput ?? "",
       ...fallback
     };

@@ -25,7 +25,8 @@ function formatLineRange(finding) {
   return `:${finding.line_start}-${finding.line_end}`;
 }
 
-function validateReviewResultShape(data) {
+/** Why `data` is not a review result with a verdict, or null when it is one. */
+export function validateReviewResultShape(data) {
   if (!data || typeof data !== "object" || Array.isArray(data)) {
     return "Expected a top-level JSON object.";
   }
@@ -79,10 +80,8 @@ function isStructuredReviewStoredResult(storedJob) {
   if (!result || typeof result !== "object" || Array.isArray(result)) {
     return false;
   }
-  return (
-    Object.prototype.hasOwnProperty.call(result, "result") ||
-    Object.prototype.hasOwnProperty.call(result, "parseError")
-  );
+  // Native reviews have both keys too, with null in them while the review text itself is the result.
+  return Boolean(result.result || result.parseError);
 }
 
 function formatJobLine(job) {
@@ -221,12 +220,15 @@ export function renderSetupReport(report) {
   return `${lines.join("\n").trimEnd()}\n`;
 }
 
+const NO_VERDICT_NOTE = "This is not a clean review: there is no verdict. Run the review again.";
+
 export function renderReviewResult(parsedResult, meta) {
   if (!parsedResult.parsed) {
     const lines = [
       `# Codex ${meta.reviewLabel}`,
       "",
       "Codex did not return valid structured JSON.",
+      NO_VERDICT_NOTE,
       "",
       `- Parse error: ${parsedResult.parseError}`
     ];
@@ -247,6 +249,7 @@ export function renderReviewResult(parsedResult, meta) {
       "",
       `Target: ${meta.targetLabel}`,
       "Codex returned JSON with an unexpected review shape.",
+      NO_VERDICT_NOTE,
       "",
       `- Validation error: ${validationError}`
     ];
@@ -308,10 +311,10 @@ export function renderNativeReviewResult(result, meta) {
     ""
   ];
 
-  if (stdout) {
+  if (result.noVerdict) {
+    lines.push(result.noVerdict, NO_VERDICT_NOTE);
+  } else if (stdout) {
     lines.push(stdout);
-  } else if (result.status === 0) {
-    lines.push("Codex review completed without any stdout output.");
   } else {
     lines.push("Codex review failed.");
   }
