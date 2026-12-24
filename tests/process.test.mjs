@@ -166,7 +166,8 @@ test("listDescendantProcesses finds children and grandchildren, each with a star
   assert.ok(childEntry, "and its own child too");
   assert.equal(childEntry.marker, getProcessStartMarker(childPid));
   assert.deepEqual(listDescendantProcesses(leader.pid).map((entry) => entry.pid), [childPid]);
-  assert.deepEqual(listDescendantProcesses(leader.pid, { platform: "win32" }), [], "Windows relies on taskkill /T");
+  const noPowerShell = () => ({ status: null, stdout: "", stderr: "", error: Object.assign(new Error("spawn ENOENT"), { code: "ENOENT" }) });
+  assert.equal(listDescendantProcesses(leader.pid, { platform: "win32", runCommandImpl: noPowerShell }), null, "unknown is not none");
   assert.deepEqual(listDescendantProcesses(0), []);
 });
 
@@ -185,6 +186,49 @@ test("listDescendantProcesses reads the whole table with start times from one ps
     { pid: 300, marker: "ps-utc:Fri Dec  4 15:10:07 2026" }
   ]);
   assert.deepEqual(calls, ["ps -A -o pid=,ppid=,lstart="]);
+});
+
+test("on Windows the processes under a process are found by parent pid and creation time", () => {
+  const table = ["100 1 5000", "200 100 6000", "300 200 7000", "400 100 4000", "500 1 6500"].join("\r\n");
+  const runCommandImpl = (command, args) => ({ command, args, status: 0, signal: null, stdout: table, stderr: "", error: null });
+  // 400 names 100 as its parent, but is older: an earlier process had that pid when 400 was started.
+  assert.deepEqual(listDescendantProcesses(100, { platform: "win32", runCommandImpl }), [
+    { pid: 200, marker: "created:6000" },
+    { pid: 300, marker: "created:7000" }
+  ]);
+  const identify = (createdMs) => probeProcessIdentity(process.pid, "created:6000", fakeWindows({ createdMs }).options);
+  assert.deepEqual([identify(6000), identify(6001), identify(null)], ["same", "different", "unknown"]);
+});
+
+// The real thing on every platform: what a process started is still found and stopped once that process
+// is gone, and only that.
+test("what a process started is listed while it runs, and stopped after it has gone", async (t) => {
+  const child = "process.stdout.write('ready\\n'); setInterval(() => {}, 1000)";
+  const parent = spawn(
+    process.execPath,
+    ["-e", `const c = require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(child)}], { detached: true, stdio: ["ignore", "pipe", "ignore"] });
+      c.stdout.once("data", () => process.stdout.write(String(c.pid) + "\\n")); setInterval(() => {}, 1000);`],
+    { detached: process.platform !== "win32", stdio: ["ignore", "pipe", "ignore"] }
+  );
+  const childPid = Number(await new Promise((resolve) => parent.stdout.once("data", (chunk) => resolve(String(chunk).trim()))));
+  t.after(() => {
+    for (const pid of [parent.pid, childPid]) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // Already gone.
+      }
+    }
+  });
+  const listed = listDescendantProcesses(parent.pid);
+  assert.ok(listed?.some(({ pid }) => pid === childPid), JSON.stringify(listed));
+  const exited = new Promise((resolve) => parent.once("exit", resolve));
+  parent.kill("SIGKILL");
+  await exited;
+  assert.equal(isProcessAlive(childPid), true, "it outlives its parent");
+  const { left } = await stopListedProcesses(listed);
+  assert.deepEqual(left, []);
+  assert.equal(isProcessAlive(childPid), false);
 });
 
 test("a ps start time in the table is the marker getProcessStartMarker gives", { skip: process.platform === "win32" }, () => {
@@ -325,6 +369,21 @@ test("a taskkill that stopped the process but not all of its tree is reported as
   assert.deepEqual(survived.processes.map(({ pid, watchOnly }) => [pid, watchOnly]), [[4321, true]]);
   // A child that ended by itself while its parent was stopped is reported the same way by taskkill.
   assert.equal((await stop(() => false)).stopped, true);
+});
+
+test("a child that is already gone does not hide one that taskkill could not stop", async () => {
+  const stderr = [
+    "ERROR: The process with PID 4322 (child process of PID 1) could not be terminated.",
+    "Reason: There is no running instance of the task.",
+    "ERROR: The process with PID 4321 (child process of PID 1) could not be terminated.",
+    "Reason: Access is denied."
+  ].join("\r\n");
+  for (const status of [255, 128]) {
+    const { options } = fakeWindows({ createdMs: Date.now() - 5000, taskkill: { status, stderr } });
+    const outcome = await stopRecordedProcessTree(process.pid, `seen:${Date.now()}`, { ...options, isAliveImpl: (pid) => pid === 4321 });
+    assert.equal(outcome.reason, "children-running", `exit code ${status}`);
+    assert.deepEqual(outcome.processes.map(({ pid }) => pid), [4321]);
+  }
 });
 
 test("a partial taskkill that names no process leaves the rest unknown, not gone", async () => {

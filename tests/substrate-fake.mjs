@@ -111,6 +111,18 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       if (!record) return send({ id: message.id, error: { code: -32600, message: "thread not found: " + p.threadId } });
       if (record.status !== "active") return send({ id: message.id, error: { code: -32600, message: "no active turn to interrupt" } });
       if (MODE === "interrupt-fails") return send({ id: message.id, error: { code: -32603, message: "internal error" } });
+      if (record.child && MODE === "subagent-refuses" && !fs.existsSync(LOG + ".allow")) {
+        return send({ id: message.id, error: { code: -32603, message: "subagent will not stop" } });
+      }
+      if (record.child && MODE === "subagent-slow") {
+        // Codex answers once the turn has ended, and this one takes its time.
+        return void setTimeout(() => {
+          record.status = "idle";
+          log({ event: "subagent-over", threadId: p.threadId });
+          send({ method: "turn/completed", params: { threadId: p.threadId, turn: turn(p.turnId, "interrupted") } });
+          send({ id: message.id, result: {} });
+        }, 1500);
+      }
       if (MODE === "late-subagent-turn" && !record.child) {
         // A subagent whose thread, and then its turn, start while the parent is being interrupted.
         const child = "thr_" + process.pid + "_" + nextThread++;
@@ -144,6 +156,16 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       }
       send({ id: message.id, result: { turn: turn(turnId) } });
       send({ method: "turn/started", params: { threadId, turn: turn(turnId) } });
+      if (MODE === "subagent-slow" || MODE === "subagent-refuses") {
+        // A subagent with a turn of its own; both run until they are interrupted.
+        const child = "thr_" + process.pid + "_" + nextThread++;
+        const childTurn = "turn_" + nextTurn++;
+        threads.set(child, { status: "active", turns: [], child: true });
+        send({ method: "thread/started", params: { thread: thread(child, { parentThreadId: threadId }) } });
+        send({ method: "turn/started", params: { threadId: child, turn: turn(childTurn) } });
+        log({ event: "subagent-runs", threadId: child });
+        return;
+      }
       if (MODE === "subagent" || MODE === "subagent-late") {
         const child = "thr_" + process.pid + "_" + nextThread++;
         threads.set(child, { status: "idle", turns: [] });
@@ -216,9 +238,10 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
   }
   return {
     logPath,
+    // Whole lines only: the last one may still be being written.
     entries: () =>
       fs.existsSync(logPath)
-        ? fs.readFileSync(logPath, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line))
+        ? fs.readFileSync(logPath, "utf8").split("\n").slice(0, -1).filter(Boolean).map((line) => JSON.parse(line))
         : []
   };
 }

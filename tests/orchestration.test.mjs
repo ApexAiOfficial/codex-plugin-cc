@@ -837,7 +837,8 @@ test("a notification claim lapses when the watcher that made it is gone", async 
   const env = { ...ctx.env, CODEX_COMPANION_SESSION_ID: "sess-lapse" };
   companionJson(["delegate", "--ticket", "stale", "Work.\nFAKE_WRITE src/s.js 1"], { cwd: ctx.repo, env });
   companionJson(["delegate", "--ticket", "held", "Work.\nFAKE_WRITE src/h.js 1"], { cwd: ctx.repo, env });
-  await waitFor(() => ["stale", "held"].every((id) => readJobFor(ctx.repo, id).status === "completed"));
+  // The job ends a moment before its ticket names it as the last one.
+  await waitFor(() => ["stale", "held"].every((id) => readTicketRecord(ctx.repo, id).lastJobId && readJobFor(ctx.repo, id).status === "completed"));
   const dead = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
   await new Promise((resolve) => dead.on("exit", resolve));
   const claim = (id, pending) => {
