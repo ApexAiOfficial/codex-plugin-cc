@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.1.5 (2026-12-24): cancel says "cancelled" only once the work has ended, and never stops another program
+
+- **Fix: `/codex:cancel` no longer says "Cancelled" while Codex is still working.** It did so for a foreground command, which leads no process group of its own (upstream #786), for a process that ignored SIGTERM, and for a process whose identity could not be checked. Cancel now records the request, asks Codex to end the turn, waits for the job's own end, stops what is left and checks that it is gone. If any of that cannot be confirmed, the answer is "Not cancelled yet" with the reason and exit code 1, and the job stays active with its pid, so you can run the command again. `/codex:status` shows the open request.
+- **Fix: a process is stopped only if it is verified to be the recorded one, on every platform.**
+  - Windows: the check uses the process's creation time and command line, read through PowerShell (upstream #743). If PowerShell gives no answer, the process is left alone.
+  - macOS: start times are compared in UTC and in one language. Before, a change of time zone made a job's own process look like another one.
+  - When another program has the job's old pid, cancel leaves it alone, says so, and records the job as cancelled. It used to say "No job found".
+  - SessionEnd recognizes a broker by its endpoint, no longer by the script name that every broker shares, so it cannot stop another workspace's broker.
+- **Fix: a Codex turn whose command was killed is interrupted.** When the host stopped a foreground command (a tool timeout, a closed terminal), its turn went on in the shared runtime, and could go on writing, for a command that no longer existed (upstream #634, #228, #432). The broker now interrupts a turn once its last client is gone. **This is a change if you relied on such a turn finishing by itself: use `--background` or a ticket for work that must outlive its command.**
+- Fix (Windows): `taskkill`'s result is read from its exit code, so it works in every display language. A refused or partial stop is reported instead of ending the command with an error before anything was recorded (upstream #219, #423, #525, #647, #708).
+- Fix: a job cancelled while it was queued never starts, even if its worker comes up later. A job that completes while the cancel is under way keeps its result and is reported as completed.
+- Fix: a task whose worker died no longer blocks `--resume-last` and the rescue resume question, and the Stop hook no longer calls it running (upstream #222). If the Codex process of a dead worker is still running, the job says so with its pid, and `/codex:cancel` stops it.
+- Fix: `/codex:cancel` and `/codex:result` look a job id up among all jobs. A finished job is reported with the way it ended, and a prefix that fits several jobs is an error instead of silently meaning the active one (upstream #639).
+- Fix: a command that runs as pid 1 in a container is never signalled as a process group. `kill(-1)` would have reached every process there.
+- `cancel --json` has the new fields `confirmed`, `interruptDetail` and `forcedTermination` for every job, and `reason` and `pid` when the cancel is not confirmed. `status` is the job's real status, no longer always `cancelled`.
+- `doctor` on Windows says whether process identity can be verified.
+- Tests: every case runs against real processes, among them unrelated live ones that hold a job's or a broker's pid. The process tests now also run on Windows and macOS in CI; the rest of the suite runs on Linux only.
+- Not changed: there is still no hard time limit for one turn (upstream #478), and a host that kills a background worker's whole process tree still ends that job, as `worker-lost` (upstream #432, #517).
+
 ## 1.1.4 (2026-12-17): stop what the app-server started and the brokers used elsewhere; bounded review lists; hard links skipped; upgrade and rollback
 
 - Fix: the review context's Git lists are capped. The Git status, changed-file, commit-log and diff-stat lists had no limit, so a repository with thousands of untracked files or commits could flood the adversarial review prompt. Each list keeps at most 200 lines and 32 KiB, the diff stat keeps its totals line, and a last line says how many lines were left out and which git command shows them all. The summary counts still cover every file.

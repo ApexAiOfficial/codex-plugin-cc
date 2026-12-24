@@ -55,7 +55,7 @@ Releases up to 1.1.1 used upstream's marketplace name, so those installs are `co
 
    ```bash
    claude plugin disable codex@openai-codex
-   claude plugin marketplace add ApexAiOfficial/codex-plugin-cc#v1.1.4
+   claude plugin marketplace add ApexAiOfficial/codex-plugin-cc#v1.1.5
    claude plugin install codex@codex-plugin-cc
    ```
 
@@ -246,14 +246,14 @@ In the session, paste the prompt from `tests/drills/live-check-prompt.md`, wait 
 
 ## Not yet validated here
 
-These are expected to work but have not been exercised end to end: Windows and macOS behavior, account switching mid-ticket, and step 7 of the move from `openai-codex` to `codex-plugin-cc` on a real install (step 7 deletes the old data directory, so back it up first, as step 2 says).
+These are expected to work but have not been exercised end to end: Windows and macOS behavior (CI runs only `tests/process.test.mjs` there), account switching mid-ticket, and step 7 of the move from `openai-codex` to `codex-plugin-cc` on a real install (step 7 deletes the old data directory, so back it up first, as step 2 says).
 
 To check Windows, on a Windows machine with Node 22 or later, Git and the Codex CLI (PowerShell):
 
 1. Run the suite from a clone at the release tag. Expect no failures; the tests that need POSIX links or FIFOs report as skipped.
 
    ```powershell
-   git clone https://github.com/ApexAiOfficial/codex-plugin-cc; cd codex-plugin-cc; git checkout v1.1.4
+   git clone https://github.com/ApexAiOfficial/codex-plugin-cc; cd codex-plugin-cc; git checkout v1.1.5
    npm ci; npm test
    ```
 
@@ -268,5 +268,5 @@ To check Windows, on a Windows machine with Node 22 or later, Git and the Codex 
 
    Expect `sym.txt` and `hard.txt` marked skipped, and no `OUTSIDE_SENTINEL` in the output.
 
-3. Install the release as the README describes, run `/codex:setup`, then `/codex:review --background`, `/codex:status` and `/codex:result`.
+3. Install the release as the README describes, run `/codex:setup`, then `/codex:review --background`, `/codex:status` and `/codex:result`. Then start a longer `/codex:rescue --background` task and run `/codex:cancel`: expect "Cancelled", and no `codex` process of that task left in Task Manager.
 4. End the session, wait 30 minutes, and check that no broker is left: `Get-CimInstance Win32_Process | Where-Object CommandLine -match 'app-server-broker'` prints nothing.

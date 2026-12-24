@@ -55,10 +55,10 @@ To try the fork without replacing an installed upstream plugin, run `claude --pl
 Add the marketplace in Claude Code, pinned to a release:
 
 ```bash
-/plugin marketplace add ApexAiOfficial/codex-plugin-cc#v1.1.4
+/plugin marketplace add ApexAiOfficial/codex-plugin-cc#v1.1.5
 ```
 
-Without `#v1.1.4` the marketplace follows the repository's default branch, which carries unreleased changes. To change releases later, or go back, see [Upgrade or roll back](#upgrade-or-roll-back).
+Without `#v1.1.5` the marketplace follows the repository's default branch, which carries unreleased changes. To change releases later, or go back, see [Upgrade or roll back](#upgrade-or-roll-back).
 
 If upstream's plugin (`codex@openai-codex`) is installed, read [Moving from upstream](#moving-from-upstream) first.
 
@@ -274,7 +274,13 @@ Examples:
 
 ### `/codex:cancel`
 
-Cancels an active background Codex job.
+Cancels an active Codex job.
+
+It asks Codex to end the turn, stops what is left of the job, and says "Cancelled" only once that has really ended.
+If the end cannot be confirmed (for example, because a process cannot be verified as the job's own), it says "Not cancelled yet" with the reason, leaves that process alone, and keeps the job active so you can run the command again.
+`/codex:status` shows such an open request.
+
+A review or task that runs in the foreground ends with its command: if the command is stopped, its Codex turn is interrupted too. Use `--background` for work that should go on.
 
 Examples:
 

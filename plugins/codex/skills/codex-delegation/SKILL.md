@@ -113,7 +113,7 @@ Keep independence intact before synthesis: do not feed Codex Claude's conclusion
 
 Ticket state lives outside Claude's context. After compaction, restart, or `/clear`, the session start lists open tickets. Run `node "$CODEX_COMPANION" tickets` for the ledger and `show <ticket>` for details. Repository evidence (the diff, test results, the ticket record) outranks recollection. A worker that died is reported as `worker-lost`, and `followup` continues the same thread.
 
-Stop a ticket with `node "$CODEX_COMPANION" cancel <ticket>`. The live turn is interrupted cleanly first, and the verified process tree is terminated only if it does not exit.
+Stop a ticket with `node "$CODEX_COMPANION" cancel <ticket>`. The live turn is interrupted cleanly first, and the verified process tree is terminated only if it does not exit. "Cancelled" means the work has ended. "Not cancelled yet" (exit code 1) means it could not be confirmed: treat Codex as still able to write, and run `cancel` again or read `show <ticket>` before you touch the same files.
 
 ## Additional resources
 
