@@ -401,6 +401,18 @@ rl.on("line", (line) => {
         break;
       }
 
+      case "thread/read": {
+        // As Codex 0.157.1 does: a status for every thread, a turn list only for a persistent one.
+        const thread = ensureThread(state, message.params.threadId);
+        if (message.params.includeTurns) {
+          send({ id: message.id, error: { code: -32600, message: "ephemeral threads do not support includeTurns" } });
+          break;
+        }
+        const running = [...interruptibleTurns.values()].some((pending) => pending.threadId === thread.id);
+        send({ id: message.id, result: { thread: { ...buildThread(thread), status: { type: running ? "active" : "idle" } } } });
+        break;
+      }
+
       case "thread/list": {
         let threads = state.threads.slice();
         if (message.params.cwd) {

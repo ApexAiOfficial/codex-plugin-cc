@@ -114,9 +114,41 @@ test("a turn fails fast when the app-server dies mid-turn", () =>
 
 test("a turn whose completion event is lost is recovered from the thread record", () =>
   withEnv({ FAKE_SUBSTRATE_MODE: "lost-completion", CODEX_COMPANION_TURN_PROBE_MS: "300" }, async () => {
-    const result = await runAppServerTurn(repo(), { prompt: "work", disableBroker: true });
+    const result = await runAppServerTurn(repo(), { prompt: "work", persistThread: true, disableBroker: true });
     assert.equal(result.turn.status, "completed");
     assert.equal(result.status, 0);
+  }));
+
+test("a final answer does not end a turn that the app-server still calls active", () =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "work-after-final" }, async () => {
+    const result = await runAppServerTurn(repo(), { prompt: "work", sandbox: "workspace-write", disableBroker: true });
+    assert.equal(result.status, 0);
+    assert.equal(result.finalMessage, "real answer");
+    assert.deepEqual(result.touchedFiles, ["late.txt"], "work after the first answer belongs to the result");
+  }));
+
+test("an ephemeral thread without a completion event ends when the app-server calls it idle", () =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "answered-lost-completion" }, async () => {
+    const started = Date.now();
+    const result = await runAppServerTurn(repo(), { prompt: "work", disableBroker: true });
+    assert.equal(result.status, 0);
+    assert.equal(result.finalMessage, "the answer");
+    assert.ok(Date.now() - started < 5000, "it does not wait for the two-minute watchdog");
+  }));
+
+test("a thread that ended in a system error is not reported as completed", () =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "answered-system-error" }, async () => {
+    const result = await runAppServerTurn(repo(), { prompt: "work", disableBroker: true });
+    assert.equal(result.status, 1);
+    assert.equal(result.turn.status, "failed");
+  }));
+
+test("an ephemeral thread that went idle without an answer fails, and says what happened", () =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "lost-completion", CODEX_COMPANION_TURN_PROBE_MS: "300" }, async () => {
+    await assert.rejects(
+      runAppServerTurn(repo(), { prompt: "work", disableBroker: true }),
+      /thread is idle but turn \S+ never reported completion/
+    );
   }));
 
 test("a quiet but active turn is never failed for silence", () =>
