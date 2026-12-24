@@ -1110,17 +1110,22 @@ export async function getCodexAuthStatus(cwd, options = {}) {
   }
 }
 
-// Codex's answers that prove a turn is not running on the app-server that was asked.
-const TURN_NOT_RUNNING = /no active turn|expected active turn id|thread not (?:found|loaded)/i;
+// Codex's answers that say a turn is not running on the app-server that was asked: for good (the
+// thread is gone, or already on another turn), or only so far (see END_TURN_SETTLE_MS).
+const TURN_OVER = /expected active turn id|thread not (?:found|loaded)/i;
+const TURN_NOT_ACTIVE = /no active turn/i;
 const BROKER_GONE_CODES = new Set(["ENOENT", "ECONNREFUSED"]);
 const END_TURN_POLL_MS = 200;
+// Codex answers turn/start before the turn is active, and refuses to interrupt it in between. So
+// "not active" is proof only once it has held this long.
+const END_TURN_SETTLE_MS = 1000;
 
 /**
  * End a job's turn on the workspace's shared broker. `interrupted` says that this call ended it,
  * `ended` that it is proven not to run (any more): Codex answers turn/interrupt only after the turn
  * has ended, and refuses it when no such turn is active. Without a recorded turn id (the job stopped
  * before Codex answered) the thread's own status is the proof; the broker interrupts a turn whose
- * client is gone.
+ * client is gone. Bounded by `timeoutMs`, connecting included.
  */
 export async function endSharedTurn(cwd, { threadId = null, turnId = null }, { timeoutMs = 8000 } = {}) {
   const outcome = (ended, interrupted, detail) => ({ attempted: Boolean(threadId), ended, interrupted, detail });
@@ -1131,28 +1136,33 @@ export async function endSharedTurn(cwd, { threadId = null, turnId = null }, { t
   const deadline = Date.now() + timeoutMs;
   let client = null;
   let detail = "no answer";
+  let inactiveSince = null;
   try {
-    client = await CodexAppServerClient.connect(cwd, { brokerEndpoint });
+    client = await CodexAppServerClient.connect(cwd, { brokerEndpoint, connectTimeoutMs: timeoutMs });
     while (Date.now() < deadline) {
       const options = { timeoutMs: Math.max(1, deadline - Date.now()) };
+      let inactive = false;
       try {
         if (turnId) {
           await client.request("turn/interrupt", { threadId, turnId }, options);
           return outcome(true, true, `Interrupted ${turnId} on ${threadId}.`);
         }
         const { thread } = await client.request("thread/read", { threadId }, options);
-        if (thread?.status?.type !== "active") {
-          return outcome(true, false, `Thread ${threadId} is not active.`);
-        }
-        detail = `thread ${threadId} is still active`;
+        inactive = thread?.status?.type !== "active";
+        detail = `thread ${threadId} is ${inactive ? "not" : "still"} active`;
       } catch (error) {
         detail = error instanceof Error ? error.message : String(error);
-        if (TURN_NOT_RUNNING.test(detail)) {
+        if (TURN_OVER.test(detail)) {
           return outcome(true, false, detail);
         }
-        if (error?.rpcCode !== BROKER_BUSY_RPC_CODE) {
+        inactive = TURN_NOT_ACTIVE.test(detail);
+        if (!inactive && error?.rpcCode !== BROKER_BUSY_RPC_CODE) {
           return outcome(false, false, detail);
         }
+      }
+      inactiveSince = inactive ? (inactiveSince ?? Date.now()) : null;
+      if (inactive && Date.now() - inactiveSince >= END_TURN_SETTLE_MS) {
+        return outcome(true, false, detail);
       }
       await new Promise((resolve) => setTimeout(resolve, END_TURN_POLL_MS));
     }

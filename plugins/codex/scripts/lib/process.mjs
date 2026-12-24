@@ -13,6 +13,8 @@ const STOP_POLL_MS = 50;
 // machine; past this the identity is unknown, and nothing is signalled.
 const WINDOWS_QUERY_MS = 4000;
 const TASKKILL_MS = 10000;
+// With less time than this left before a caller's deadline, a PowerShell query is not even started.
+const WINDOWS_QUERY_MIN_MS = 500;
 // taskkill's exit code for "no such process", whatever language its message is in.
 const TASKKILL_NOT_FOUND = 128;
 // `ps` prints start times in the caller's time zone and language, so both are fixed: a marker
@@ -136,12 +138,19 @@ function readPsStartTime(pid, options, env) {
   return !result.error && result.status === 0 ? result.stdout.trim() : "";
 }
 
-/** Creation time (epoch ms) and command line of a live Windows process, or null when unreadable. */
+/**
+ * Creation time (epoch ms) and command line of a live Windows process, or null when unreadable or
+ * when `options.deadline` (epoch ms) leaves no time to ask.
+ */
 function readWindowsProcess(pid, options = {}) {
+  const timeout = Math.min(WINDOWS_QUERY_MS, (options.deadline ?? Infinity) - Date.now());
+  if (timeout < WINDOWS_QUERY_MIN_MS) {
+    return null;
+  }
   const script = `$p = Get-CimInstance Win32_Process -Filter "ProcessId=${pid}"; if ($p) { ([DateTimeOffset]$p.CreationDate).ToUnixTimeMilliseconds(); $p.CommandLine }`;
   const result = (options.runCommandImpl ?? runCommand)("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
     shell: false,
-    timeout: WINDOWS_QUERY_MS
+    timeout
   });
   const [created, ...rest] = !result.error && result.status === 0 ? result.stdout.trim().split(/\r?\n/) : [];
   return /^\d+$/.test(created ?? "") ? { createdMs: Number(created), commandLine: rest.join("\n").trim() || null } : null;
@@ -213,6 +222,12 @@ export function probeProcessIdentity(pid, marker, options = {}) {
   return "unknown";
 }
 
+/** True unless the recorded process is proven to be gone: "cannot tell" is not "has ended". */
+export function mayStillRun(pid, marker, options = {}) {
+  const identity = probeProcessIdentity(pid, marker, options);
+  return identity === "same" || identity === "unknown";
+}
+
 function isLinuxZombie(pid) {
   try {
     const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
@@ -233,6 +248,20 @@ export function isRecycledPid(pid, marker) {
 /** Kill-safety check: true only when the process is verified to be the one we recorded. */
 export function isSameProcess(pid, marker, options = {}) {
   return probeProcessIdentity(pid, marker, options) === "same";
+}
+
+/**
+ * What a partial taskkill left behind. Its messages are localized, but they name every process by
+ * pid, so each number in them is looked up. A number is only a hint, never a process to signal:
+ * the result is marked `watchOnly`. Null when the output names no process at all.
+ */
+function survivorsOfTaskkill(result, options) {
+  const named = `${result.stderr}\n${result.stdout}`.match(/\d+/g);
+  if (!named) {
+    return null;
+  }
+  const alive = options.isAliveImpl ?? isProcessAlive;
+  return [...new Set(named.map(Number))].filter((pid) => alive(pid)).map((pid) => ({ pid, marker: `${SEEN_MARKER}${Date.now()}`, watchOnly: true }));
 }
 
 function looksLikeMissingProcessMessage(text) {
@@ -261,7 +290,7 @@ export function terminateProcessTree(pid, options = {}) {
       cwd: options.cwd,
       env: options.env,
       shell: false,
-      timeout: TASKKILL_MS
+      timeout: Math.max(WINDOWS_QUERY_MIN_MS, Math.min(TASKKILL_MS, (options.deadline ?? Infinity) - Date.now()))
     });
 
     if (!result.error && result.status === 0) {
@@ -360,7 +389,8 @@ function forceKillTree(pid, killImpl, tree = true) {
  * /T /F on Windows), then SIGKILL after `graceMs`. Only a process verified to be the recorded
  * incarnation is ever signalled (fail closed). `stopped` is true only once that process is provably
  * gone, and with it every process that was under it when the stop began; a failed, refused or
- * unverifiable stop says so instead of pretending.
+ * unverifiable stop says so instead of pretending. With the reason "children-running", `processes`
+ * lists what is left, or is null when that is not known.
  * `waitFirstMs` first gives a process that was asked to exit a chance to do so on its own.
  * `tree: false` stops the process alone: a foreground command may have started the shared broker,
  * which other sessions use.
@@ -383,8 +413,8 @@ export async function stopRecordedProcessTree(pid, marker, options = {}) {
   // Listed while they can still be found: once their parent is gone they belong to init.
   const descendants = tree ? listDescendantProcesses(pid, options) : [];
   const finish = async (outcome) => {
-    const { remaining } = await stopListedProcesses(descendants, { ...options, graceMs: options.descendantGraceMs ?? STOP_KILL_WAIT_MS });
-    return remaining > 0 ? { stopped: false, reason: "children-running" } : { stopped: true, ...outcome };
+    const { left } = await stopListedProcesses(descendants, { ...options, graceMs: options.descendantGraceMs ?? STOP_KILL_WAIT_MS });
+    return left.length > 0 ? { stopped: false, reason: "children-running", processes: left } : { stopped: true, ...outcome };
   };
   let sent;
   try {
@@ -396,7 +426,11 @@ export async function stopRecordedProcessTree(pid, marker, options = {}) {
     return { stopped: false, reason: "kill-failed", error: error instanceof Error ? error.message : String(error) };
   }
   if (sent.partial) {
-    return { stopped: false, reason: "children-running", error: formatCommandFailure(sent.result) };
+    const processes = survivorsOfTaskkill(sent.result, options);
+    // Children that ended together with their parent are reported as failures too.
+    return processes?.length === 0
+      ? { stopped: true, method: sent.method }
+      : { stopped: false, reason: "children-running", processes, error: formatCommandFailure(sent.result) };
   }
   if (await waitUntilGone(pid, marker, options.graceMs ?? STOP_GRACE_MS, options)) {
     return finish({ method: sent.method });
@@ -491,14 +525,14 @@ function readProcessTable(platform, options = {}) {
 /**
  * Stop processes listed by listDescendantProcesses: SIGTERM to each one still verified to be the
  * listed incarnation, then SIGKILL to any of those still running after `graceMs`. Bounded and best
- * effort; a process whose identity cannot be verified any more is never signalled. `remaining` counts
- * the listed ones that are still running at the end.
+ * effort; a process whose identity cannot be verified any more is never signalled. `left` lists the
+ * ones that are not proven to be gone at the end.
  */
 export async function stopListedProcesses(listed, options = {}) {
   const killImpl = options.killImpl ?? process.kill.bind(process);
   const signalVerified = (entries, signal) =>
-    entries.filter(({ pid, marker }) => {
-      if (!isSameProcess(pid, marker, options)) {
+    entries.filter(({ pid, marker, watchOnly }) => {
+      if (watchOnly || !isSameProcess(pid, marker, options)) {
         return false;
       }
       try {
@@ -508,10 +542,10 @@ export async function stopListedProcesses(listed, options = {}) {
         return false; // Already gone, or not ours to signal.
       }
     });
-  const countRunning = () => listed.filter(({ pid, marker }) => isSameProcess(pid, marker, options)).length;
+  const stillThere = () => listed.filter(({ pid, marker }) => mayStillRun(pid, marker, options));
   const terminated = signalVerified(listed, "SIGTERM");
   if (terminated.length === 0) {
-    return { terminated: 0, killed: 0, remaining: countRunning() };
+    return { terminated: 0, killed: 0, left: stillThere() };
   }
   // Identity was verified before signalling; while waiting, liveness is enough (and cheap
   // everywhere), and the SIGKILL below verifies identity again.
@@ -522,10 +556,10 @@ export async function stopListedProcesses(listed, options = {}) {
   }
   const killed = signalVerified(terminated, "SIGKILL").length;
   const killDeadline = Date.now() + (killed > 0 ? STOP_KILL_WAIT_MS : 0);
-  while (countRunning() > 0 && Date.now() < killDeadline) {
+  while (stillThere().length > 0 && Date.now() < killDeadline) {
     await sleep(STOP_POLL_MS);
   }
-  return { terminated: terminated.length, killed, remaining: countRunning() };
+  return { terminated: terminated.length, killed, left: stillThere() };
 }
 
 function hasExited(child) {

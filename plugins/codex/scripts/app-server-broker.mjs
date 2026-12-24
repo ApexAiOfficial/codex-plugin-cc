@@ -15,6 +15,10 @@ const STREAMING_METHODS = new Set(["turn/start", "review/start", "thread/compact
 const THREAD_CLAIMING_METHODS = new Set(["thread/start", "thread/resume", "thread/fork", "turn/start", "review/start", "thread/compact/start"]);
 const UNSUBSCRIBE_WAIT_MS = 5000;
 const ORPHAN_INTERRUPT_MS = 10000;
+// How long an unowned turn may take to become active: Codex answers turn/start, and announces a
+// subagent's thread, a moment before the turn itself runs, and refuses to interrupt it until then.
+const ORPHAN_TURN_SETTLE_MS = 2000;
+const ORPHAN_TURN_POLL_MS = 100;
 // A broker with no clients for this long exits on its own, so a Claude session that ended without
 // SessionEnd (crash, killed terminal) cannot leave it running forever.
 const IDLE_EXIT_ENV = "CODEX_COMPANION_BROKER_IDLE_MS";
@@ -107,10 +111,12 @@ async function main() {
   // Threads started with no owner left (a subagent whose parent's clients all disconnected). Their
   // notifications go to no one: a client streaming its own turn would count them as its subagents.
   const orphanThreads = new Set();
-  // The turn running on each thread, and the last one that ended there (its turn/completed can be
-  // handled before the answer that names the turn).
+  // The turn of each thread (`running` once Codex has announced it), and the last one that ended
+  // there (its turn/completed can be handled before the answer that names the turn).
   const activeTurns = new Map();
   const endedTurns = new Map();
+  // Subagent threads whose first turn has not been announced yet.
+  const subagentsBeforeTurn = new Set();
   // Sockets with a request awaiting the app-server's answer.
   const requestsInFlight = new Set();
 
@@ -129,25 +135,41 @@ async function main() {
     threadOwners.get(threadId).add(socket);
   }
 
-  function noteTurnStarted(threadId, turnId) {
+  function noteTurnStarted(threadId, turnId, running) {
+    subagentsBeforeTurn.delete(threadId);
     if (threadId && turnId && endedTurns.get(threadId) !== turnId) {
-      activeTurns.set(threadId, turnId);
+      const known = activeTurns.get(threadId);
+      activeTurns.set(threadId, { turnId, running: running || (known?.turnId === turnId && known.running) });
     }
   }
 
   /**
    * Interrupt the turn of a thread nobody owns any more: its client was killed or cancelled, so no
-   * one would get the result, and a turn that may write must not go on unseen.
+   * one would get the result, and a turn that may write must not go on unseen. A turn that is known
+   * to come but does not run yet is waited for, a moment only.
    */
-  async function interruptOrphanTurn(threadId) {
-    const turnId = activeTurns.get(threadId);
-    if (!turnId) {
-      return;
-    }
-    try {
-      await appClient.request("turn/interrupt", { threadId, turnId }, { timeoutMs: ORPHAN_INTERRUPT_MS });
-    } catch (error) {
-      process.stderr.write(`[broker] turn/interrupt ${turnId} on ${threadId} failed: ${error.message}\n`);
+  async function interruptOrphanTurn(threadId, unowned) {
+    const settled = Date.now() + ORPHAN_TURN_SETTLE_MS;
+    while (unowned()) {
+      const turn = activeTurns.get(threadId);
+      if (!turn && !subagentsBeforeTurn.has(threadId)) {
+        return;
+      }
+      if (turn) {
+        try {
+          await appClient.request("turn/interrupt", { threadId, turnId: turn.turnId }, { timeoutMs: ORPHAN_INTERRUPT_MS });
+          return;
+        } catch (error) {
+          const notRunningYet = /no active turn/i.test(error.message) && !turn.running && Date.now() < settled;
+          if (!notRunningYet) {
+            process.stderr.write(`[broker] turn/interrupt ${turn.turnId} on ${threadId} failed: ${error.message}\n`);
+            return;
+          }
+        }
+      } else if (Date.now() >= settled) {
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, ORPHAN_TURN_POLL_MS));
     }
   }
 
@@ -157,13 +179,14 @@ async function main() {
       if (!unowned()) {
         return;
       }
-      await interruptOrphanTurn(threadId);
+      await interruptOrphanTurn(threadId, unowned);
       if (!unowned()) {
         return;
       }
       threadOwners.delete(threadId);
       activeTurns.delete(threadId);
       endedTurns.delete(threadId);
+      subagentsBeforeTurn.delete(threadId);
       try {
         await appClient.request("thread/unsubscribe", { threadId }, { timeoutMs: 30000 });
         // Nothing more arrives for an unsubscribed thread; keep the orphan marker only on failure.
@@ -227,7 +250,7 @@ async function main() {
 
   function routeNotification(message) {
     if (message.method === "turn/started") {
-      noteTurnStarted(message.params?.threadId, message.params?.turn?.id);
+      noteTurnStarted(message.params?.threadId, message.params?.turn?.id, true);
     } else if (message.method === "turn/completed" && message.params?.threadId) {
       endedTurns.set(message.params.threadId, message.params.turn?.id);
       activeTurns.delete(message.params.threadId);
@@ -239,6 +262,9 @@ async function main() {
       // A subagent belongs to its parent's owners only, never to whichever client happens to be
       // streaming when it starts; a top-level thread belongs to the socket receiving the stream.
       const owners = parentThreadId ? [...(threadOwners.get(parentThreadId) ?? [])] : target ? [target] : [];
+      if (parentThreadId && !activeTurns.has(threadId) && !endedTurns.has(threadId)) {
+        subagentsBeforeTurn.add(threadId);
+      }
       for (const owner of owners) {
         claimThread(owner, threadId);
       }
@@ -415,7 +441,7 @@ async function main() {
           if (claims) {
             const threadIds = threadIdsFromResult(message.method, message.params ?? {}, result);
             if (isStreaming) {
-              noteTurnStarted(result?.reviewThreadId ?? message.params?.threadId, result?.turn?.id);
+              noteTurnStarted(result?.reviewThreadId ?? message.params?.threadId, result?.turn?.id, false);
             }
             if (socket.destroyed) {
               // The requester left before the answer (a slow thread/resume, #706). Its close handler

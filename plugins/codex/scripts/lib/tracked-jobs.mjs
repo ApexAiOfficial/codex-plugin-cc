@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import process from "node:process";
 
-import { getProcessStartMarker, probeProcessIdentity } from "./process.mjs";
+import { getProcessStartMarker, isProcessAlive, mayStillRun, probeProcessIdentity } from "./process.mjs";
 import {
   ACTIVE_JOB_STATUSES,
   listJobs,
@@ -254,7 +254,15 @@ export function enqueueDetachedJob({ scriptPath, cwd, job, request, logFile }) {
 
 /** What every finished job's record has in common: nothing of it runs any more. */
 export function finishedJobFields(status) {
-  return { status, phase: status === "completed" ? "done" : status, pid: null, appServerPid: null, appServerMarker: null, completedAt: nowIso() };
+  return {
+    status,
+    phase: status === "completed" ? "done" : status,
+    pid: null,
+    appServerPid: null,
+    appServerMarker: null,
+    cancelProblem: null,
+    completedAt: nowIso()
+  };
 }
 
 /** The status of a job that ended by itself: a cancel that was asked for explains a failure. */
@@ -345,31 +353,71 @@ function isWorkerDead(job) {
   return identity === "gone" || identity === "different";
 }
 
+// No cancel takes this long; past it, a live pid in `cancelling` is somebody else's.
+const CANCEL_LEASE_MS = 2 * 60 * 1000;
+
+/**
+ * True while a cancel is at work on the job. It stops the worker before it checks the rest, so a job
+ * whose worker is gone is not lost then: the cancel records the outcome itself.
+ */
+function cancelUnderWay(job) {
+  const by = job.cancelling;
+  return Boolean(by) && isProcessAlive(by.pid) && Date.now() - Date.parse(by.at) < CANCEL_LEASE_MS;
+}
+
+/** What the job's record still names after its worker is gone, and is not proven to have ended. */
+export function jobLeftovers(job) {
+  const server = { pid: job.appServerPid ?? null, marker: job.appServerMarker ?? null };
+  const serverIdentity = Number.isInteger(server.pid) ? probeProcessIdentity(server.pid, server.marker) : "gone";
+  return {
+    server: serverIdentity === "same" || serverIdentity === "unknown" ? server : null,
+    serverVerified: serverIdentity === "same",
+    processes: (job.cancelProblem?.processes ?? []).filter(({ pid, marker }) => mayStillRun(pid, marker)),
+    // A stop on Windows left something behind that could not be named.
+    unlisted: Boolean(job.cancelProblem?.unlisted)
+  };
+}
+
+function describeLeftovers(job, { server, serverVerified, processes, unlisted }) {
+  const cancel = `/codex:cancel ${job.id}`;
+  if (server) {
+    return serverVerified
+      ? ` The Codex process it started (pid ${server.pid}) is still running; ${cancel} stops it.`
+      : ` Pid ${server.pid}, the Codex process it started, may still be running; that could not be verified. ${cancel} checks again.`;
+  }
+  if (processes.length > 0) {
+    return ` Processes it started may still be running (pid ${processes.map(({ pid }) => pid).join(", ")}); ${cancel} checks again.`;
+  }
+  return unlisted ? " Processes it started may still be running." : "";
+}
+
 /** How a job ends whose worker is gone without a result of its own. */
 function lostWorkerFields(job) {
-  const serverPid = job.appServerPid ?? null;
-  const serverRunning = Number.isInteger(serverPid) && probeProcessIdentity(serverPid, job.appServerMarker ?? null) === "same";
-  // Proof that nothing is left: the job had an app-server of its own, that one is gone too, and no
-  // cancel saw leftovers. A turn on the shared broker is not proven over from here.
-  const ownRuntime = Boolean(job.control || serverPid);
-  if (job.cancelRequestedAt && ownRuntime && !serverRunning && job.cancelProblem?.reason !== "children-running") {
-    return { ...finishedJobFields("cancelled"), cancelProblem: null, errorMessage: "Cancelled by user." };
+  const left = jobLeftovers(job);
+  const anyLeft = Boolean(left.server || left.processes.length > 0 || left.unlisted);
+  // Proof that nothing is left: the job had an app-server of its own, that one is gone too, and so is
+  // everything a cancel listed. A turn on the shared broker is not proven over from here.
+  const ownRuntime = Boolean(job.control || job.appServerPid);
+  if (job.cancelRequestedAt && ownRuntime && !anyLeft) {
+    return { ...finishedJobFields("cancelled"), errorMessage: "Cancelled by user." };
   }
+  const openCancel = { reason: "interrupted", detail: "the cancel ended before it could check that the work is over", at: nowIso(), ...job.cancelProblem };
   return {
     ...finishedJobFields("failed"),
     failureKind: "worker-lost",
-    errorMessage: `The Codex worker process exited without recording a result.${
-      serverRunning ? ` The Codex process it started (pid ${serverPid}) is still running; /codex:cancel ${job.id} stops it.` : ""
-    }`,
-    // Kept while it runs: it is the only handle on that process.
-    ...(serverRunning ? { appServerPid: serverPid, appServerMarker: job.appServerMarker ?? null } : {})
+    errorMessage: `The Codex worker process exited without recording a result.${describeLeftovers(job, left)}`,
+    // Kept while it may run: it is the only handle on that process.
+    ...(left.server ? { appServerPid: left.server.pid, appServerMarker: left.server.marker } : {}),
+    // The request stays open, and visible, until a cancel proves that the work is over.
+    ...(job.cancelRequestedAt ? { cancelProblem: { ...openCancel, processes: left.processes } } : {})
   };
 }
 
 /**
  * Reconcile jobs recorded as active against real processes. A worker that died without
  * recording a result (crash, OOM, reboot, killed shell) is marked failed with failureKind
- * "worker-lost" instead of staying "running" forever, or cancelled if a cancel was under way.
+ * "worker-lost" instead of staying "running" forever, or cancelled if a cancel had been asked for
+ * and nothing is left. A job that a cancel is working on right now is left to that cancel.
  * Returns the ids that were reconciled.
  */
 export function reconcileActiveJobs(workspaceRoot) {
@@ -393,9 +441,15 @@ export function reconcileActiveJobs(workspaceRoot) {
           id: job.id,
           ...finishedJobFields(stored.status),
           phase: stored.phase ?? stored.status,
+          appServerPid: stored.appServerPid ?? null,
+          appServerMarker: stored.appServerMarker ?? null,
+          cancelProblem: stored.cancelProblem ?? null,
           completedAt: stored.completedAt ?? nowIso()
         });
         reconciled.push(job.id);
+        continue;
+      }
+      if (cancelUnderWay(stored ?? job)) {
         continue;
       }
       const lost = lostWorkerFields({ ...job, ...stored });

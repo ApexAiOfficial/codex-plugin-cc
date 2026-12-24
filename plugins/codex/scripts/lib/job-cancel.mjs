@@ -1,7 +1,15 @@
 import { endSharedTurn } from "./codex.mjs";
 import { sendControlMessage, waitForControlAck } from "./control-channel.mjs";
 import { readStoredJob } from "./job-control.mjs";
-import { isProcessAlive, probeProcessIdentity, stopRecordedProcessTree } from "./process.mjs";
+import {
+  isProcessAlive,
+  isSameProcess,
+  listDescendantProcesses,
+  mayStillRun,
+  probeProcessIdentity,
+  stopListedProcesses,
+  stopRecordedProcessTree
+} from "./process.mjs";
 import { ACTIVE_JOB_STATUSES, listJobs, upsertJob, withStateLock, writeJobFile } from "./state.mjs";
 import { appendLogLine, finishedJobFields, nowIso, reconcileActiveJobs } from "./tracked-jobs.mjs";
 
@@ -11,6 +19,9 @@ const OWN_END_POLL_MS = 200;
 const UNINTERRUPTED_END_MS = 2000;
 // A private app-server exits by itself once its worker is gone (its stdin closes).
 const APP_SERVER_EXIT_MS = 1500;
+// Ending the turn on the shared runtime, and the second try when the first one was not confirmed.
+const SHARED_TURN_MS = 8000;
+const SHARED_TURN_RETRY_MS = 3000;
 
 function save(workspaceRoot, record) {
   const { request: _request, result: _result, rendered: _rendered, prompt: _prompt, ...index } = record;
@@ -23,17 +34,22 @@ function readJob(workspaceRoot, jobId) {
   return { ...listJobs(workspaceRoot).find((job) => job.id === jobId), ...readStoredJob(workspaceRoot, jobId) };
 }
 
-/** Change the job under the state lock, unless it has ended meanwhile; returns the current record. */
-function updateUnfinished(workspaceRoot, jobId, change) {
-  return withStateLock(workspaceRoot, () => {
-    const job = readJob(workspaceRoot, jobId);
-    return ACTIVE_JOB_STATUSES.has(job.status) ? save(workspaceRoot, { ...job, ...change(job) }) : job;
-  });
+/** A job whose worker died may have left Codex running; cancel can still stop that. */
+function mayHaveLeftovers(job) {
+  return job.status === "failed" && job.failureKind === "worker-lost" && Boolean(job.appServerPid || job.threadId || job.cancelProblem);
 }
 
-/** A failed job whose worker died may have left Codex running; cancel can still stop that. */
-function mayHaveLeftovers(job) {
-  return job.status === "failed" && job.failureKind === "worker-lost" && Boolean(job.appServerPid || job.threadId);
+/** Work of the job may still be going on: it is active, or it lost its worker. */
+function isOpen(job) {
+  return ACTIVE_JOB_STATUSES.has(job.status) || mayHaveLeftovers(job);
+}
+
+/** Change the job under the state lock, unless it has ended by itself meanwhile; returns the current record. */
+function updateOpen(workspaceRoot, jobId, change) {
+  return withStateLock(workspaceRoot, () => {
+    const job = readJob(workspaceRoot, jobId);
+    return isOpen(job) ? save(workspaceRoot, { ...job, ...change(job) }) : job;
+  });
 }
 
 /** False once the recorded worker is gone, or its pid belongs to another process: nobody will answer. */
@@ -57,13 +73,10 @@ async function waitForOwnEnd(workspaceRoot, job, timeoutMs) {
   }
 }
 
-function describeProblem(job, part, pid, outcome) {
-  const who = part === "worker" ? "its process" : "the Codex process it started";
+function describeProblem(who, pid, outcome) {
   switch (outcome.reason) {
     case "identity-unknown":
       return `pid ${pid} is running, but it could not be verified as ${who}, so it was left alone`;
-    case "children-running":
-      return `${who} (pid ${pid}) has ended, but processes it started are still running${outcome.error ? ` (${outcome.error})` : ""}`;
     case "kill-failed":
       return `${who} (pid ${pid}) could not be stopped: ${outcome.error}`;
     default:
@@ -71,109 +84,183 @@ function describeProblem(job, part, pid, outcome) {
   }
 }
 
+const pidList = (processes) => processes.map(({ pid }) => pid).join(", ");
+
+/**
+ * The processes under the job's own ones, listed while they can still be found (once a parent is gone,
+ * its children belong to init), and those an earlier cancel could not prove gone. Under a foreground
+ * worker only its private app-server counts: the shared broker can be another child of that worker.
+ */
+function listJobProcesses(job, options) {
+  const parents = [
+    { pid: job.appServerPid, marker: job.appServerMarker ?? null },
+    ...(job.control ? [{ pid: job.pid, marker: job.pidMarker ?? null, commandHint: job.pidCommandHint ?? null }] : [])
+  ];
+  const listed = parents
+    .filter(({ pid, marker, commandHint }) => Number.isInteger(pid) && isSameProcess(pid, marker, { ...options, commandHint }))
+    .flatMap(({ pid }) => listDescendantProcesses(pid, options));
+  const known = new Map([...(job.cancelProblem?.processes ?? []), ...listed].map((entry) => [`${entry.pid} ${entry.marker}`, entry]));
+  return [...known.values()];
+}
+
 /**
  * Stop everything that can still do this job's work, and prove it: the worker, its private app-server
- * if it has one, or else its turn on the shared broker. Only processes verified to be the recorded
- * ones are signalled. A foreground worker is stopped alone, never with the processes under it: the
- * shared broker is one of them when this command started it.
+ * if it has one, what those started, or else its turn on the shared broker. Only processes verified to
+ * be the recorded ones are signalled. A foreground worker is stopped alone, never with the processes
+ * under it: the shared broker is one of them when this command started it.
  */
-async function stopJobWork(cwd, workspaceRoot, jobId, options) {
+async function stopJobWork(cwd, workspaceRoot, jobId, { turnTimeoutMs = SHARED_TURN_MS, ...options } = {}) {
   const job = readJob(workspaceRoot, jobId);
+  const processes = listJobProcesses(job, options);
+  let unlisted = Boolean(job.cancelProblem?.unlisted);
+  if (processes.length > 0) {
+    // On record before anything is stopped: a cancel that is cut short must leave the list behind.
+    updateOpen(workspaceRoot, jobId, () => ({
+      cancelProblem: { reason: "interrupted", detail: "the cancel ended before it could check that the work is over", at: nowIso(), processes, unlisted }
+    }));
+  }
+  const notEnded = (reason, pid, detail) => ({
+    ended: false,
+    reason,
+    pid,
+    detail,
+    processes: processes.filter((entry) => mayStillRun(entry.pid, entry.marker, options)),
+    unlisted
+  });
+  /** Take over what a stop left behind; true when the stop itself failed. */
+  const failed = (outcome) => {
+    if (outcome.reason !== "children-running") {
+      return !outcome.stopped;
+    }
+    const known = new Set(processes.map(({ pid, marker }) => `${pid} ${marker}`));
+    processes.push(...(outcome.processes ?? []).filter(({ pid, marker }) => !known.has(`${pid} ${marker}`)));
+    unlisted ||= !outcome.processes;
+    return false;
+  };
+
   const worker = await stopRecordedProcessTree(job.pid, job.pidMarker ?? null, {
     commandHint: job.pidCommandHint ?? null,
     tree: Boolean(job.control),
     ...options
   });
-  if (!worker.stopped) {
-    return { ended: false, reason: worker.reason, pid: job.pid, detail: describeProblem(job, "worker", job.pid, worker) };
+  if (failed(worker)) {
+    return notEnded(worker.reason, job.pid, describeProblem("its process", job.pid, worker));
   }
   // Read again: the worker may have recorded its app-server or its turn just before it ended.
   const last = readJob(workspaceRoot, jobId);
   const server = await stopRecordedProcessTree(last.appServerPid, last.appServerMarker ?? null, { waitFirstMs: APP_SERVER_EXIT_MS, ...options });
-  if (!server.stopped) {
-    return { ended: false, reason: server.reason, pid: last.appServerPid, detail: describeProblem(last, "app-server", last.appServerPid, server) };
+  if (failed(server)) {
+    return notEnded(server.reason, last.appServerPid, describeProblem("the Codex process it started", last.appServerPid, server));
   }
-  const outcome = { ended: true, forced: Boolean(worker.method || server.method), pidReused: worker.reason === "pid-reused" };
+  const { left, terminated } = await stopListedProcesses(processes, options);
+  if (left.length > 0) {
+    return notEnded("children-running", left[0].pid, `processes it started may still be running (pid ${pidList(left)})`);
+  }
+  if (unlisted) {
+    return notEnded("children-running", null, "Windows could not stop every process it started, and did not say which");
+  }
+  const outcome = { ended: true, forced: Boolean(worker.method || server.method || terminated), pidReused: worker.reason === "pid-reused" };
   if (last.control || last.appServerPid) {
     return outcome;
   }
-  const turn = await endSharedTurn(cwd, last);
+  const turn = await endSharedTurn(cwd, last, { timeoutMs: turnTimeoutMs });
   if (!turn.ended) {
-    return { ended: false, reason: "turn-unconfirmed", pid: null, detail: `Codex did not confirm that turn ${last.turnId ?? "(unknown)"} ended: ${turn.detail}` };
+    return notEnded("turn-unconfirmed", null, `Codex did not confirm that turn ${last.turnId ?? "(unknown)"} ended: ${turn.detail}`);
   }
   return { ...outcome, interrupted: turn.interrupted };
 }
 
 /**
  * Cancel a job. The request is recorded before anything is touched, and "cancelled" is recorded only
- * once the work is proven to be over. Otherwise the job stays active, keeps its pid, and the result
- * says why (`confirmed: false`), so the cancel can be repeated.
+ * once the work is proven to be over. Otherwise the result says why (`confirmed: false`), and the
+ * request stays open on the job, so the cancel can be repeated: the job stays active while its worker
+ * may still run, and is a failed one ("worker-lost") once only what the worker left behind may.
  */
 export async function cancelJob(cwd, workspaceRoot, jobId, { gracefulMs = GRACEFUL_CANCEL_TIMEOUT_MS, stop = {} } = {}) {
   const requestedAt = nowIso();
-  const cancelledFields = () => ({ ...finishedJobFields("cancelled"), cancelledAt: nowIso(), cancelProblem: null, errorMessage: "Cancelled by user." });
-  // A queued job has not started, and its worker checks this record, under the same lock, before it does.
-  let job = updateUnfinished(workspaceRoot, jobId, (current) =>
-    current.status === "queued"
-      ? { ...cancelledFields(), cancelRequestedAt: requestedAt }
-      : { cancelRequestedAt: current.cancelRequestedAt ?? requestedAt, phase: "cancelling" }
-  );
+  const cancelledFields = () => ({
+    ...finishedJobFields("cancelled"),
+    cancelledAt: nowIso(),
+    cancelling: null,
+    failureKind: null,
+    errorMessage: "Cancelled by user."
+  });
   const report = (current, extra = {}) => ({ job: current, confirmed: true, attempted: false, interrupted: false, detail: null, forced: false, ...extra });
-  const active = ACTIVE_JOB_STATUSES.has(job.status);
-  if (!active) {
-    if (job.cancelRequestedAt === requestedAt) {
-      appendLogLine(job.logFile, "Cancelled by user before it started.");
-      return report(job);
+  let lost = false;
+  let startedAlready = true;
+  let job = updateOpen(workspaceRoot, jobId, (current) => {
+    // A queued job has not started, and its worker checks this record, under the same lock, before it does.
+    startedAlready = current.status !== "queued";
+    lost = !ACTIVE_JOB_STATUSES.has(current.status);
+    if (!startedAlready) {
+      return { ...cancelledFields(), cancelRequestedAt: requestedAt };
     }
-    if (!mayHaveLeftovers(job)) {
-      reconcileActiveJobs(workspaceRoot);
-      return report(job, { alreadyFinished: true });
-    }
-    const leftovers = await stopJobWork(cwd, workspaceRoot, jobId, stop);
-    if (!leftovers.ended) {
-      return report(job, { confirmed: false, reason: leftovers.reason, pid: leftovers.pid, detail: leftovers.detail });
-    }
-    if (!leftovers.forced && !leftovers.interrupted) {
-      return report(job, { alreadyFinished: true });
-    }
-    appendLogLine(job.logFile, "Cancelled by user: stopped what its lost worker had left running.");
-    job = withStateLock(workspaceRoot, () => save(workspaceRoot, { ...readJob(workspaceRoot, jobId), ...cancelledFields(), failureKind: null }));
-    return report(job, leftovers);
+    return lost
+      ? {}
+      : { cancelRequestedAt: current.cancelRequestedAt ?? requestedAt, cancelling: { pid: process.pid, at: requestedAt }, phase: "cancelling" };
+  });
+  if (!startedAlready) {
+    appendLogLine(job.logFile, "Cancelled by user before it started.");
+    return report(job);
+  }
+  if (!isOpen(job)) {
+    reconcileActiveJobs(workspaceRoot);
+    return report(job, { alreadyFinished: true });
   }
 
-  let interrupt = { attempted: false, interrupted: false, detail: null };
-  const answering = workerMayRun(job);
-  if (job.control && answering) {
-    interrupt = await interruptThroughWorker(workspaceRoot, job, gracefulMs);
-  } else if (!job.control && !job.appServerPid && job.turnId) {
-    interrupt = await endSharedTurn(cwd, job);
-  }
-  if (interrupt.attempted) {
-    appendLogLine(
-      job.logFile,
-      interrupt.interrupted ? `Interrupted Codex turn ${job.turnId ?? ""}.` : `Codex turn interrupt failed${interrupt.detail ? `: ${interrupt.detail}` : "."}`
-    );
-  }
-  if (answering && interrupt.attempted) {
-    await waitForOwnEnd(workspaceRoot, job, interrupt.interrupted ? gracefulMs : Math.min(gracefulMs, UNINTERRUPTED_END_MS));
+  let interrupt = { attempted: false, interrupted: false, ended: false, detail: null };
+  if (!lost) {
+    const answering = workerMayRun(job);
+    if (job.control && answering) {
+      interrupt = await interruptThroughWorker(workspaceRoot, job, gracefulMs);
+    } else if (!job.control && !job.appServerPid && job.turnId) {
+      interrupt = await endSharedTurn(cwd, job, { timeoutMs: SHARED_TURN_MS });
+    }
+    if (interrupt.attempted) {
+      appendLogLine(
+        job.logFile,
+        interrupt.interrupted ? `Interrupted Codex turn ${job.turnId ?? ""}.` : `Codex turn interrupt failed${interrupt.detail ? `: ${interrupt.detail}` : "."}`
+      );
+    }
+    if (answering && interrupt.attempted) {
+      await waitForOwnEnd(workspaceRoot, job, interrupt.interrupted ? gracefulMs : Math.min(gracefulMs, UNINTERRUPTED_END_MS));
+    }
   }
 
   const result = { attempted: interrupt.attempted, interrupted: interrupt.interrupted, detail: interrupt.detail };
-  job = readJob(workspaceRoot, jobId);
-  if (!ACTIVE_JOB_STATUSES.has(job.status)) {
-    return report(job, result);
+  if (!isOpen(readJob(workspaceRoot, jobId))) {
+    return report(readJob(workspaceRoot, jobId), result);
   }
-  const stopped = await stopJobWork(cwd, workspaceRoot, jobId, stop);
-  if (!stopped.ended) {
-    const problem = { reason: stopped.reason, detail: stopped.detail, at: nowIso() };
-    job = updateUnfinished(workspaceRoot, jobId, () => ({ cancelProblem: problem }));
-    if (ACTIVE_JOB_STATUSES.has(job.status)) {
-      appendLogLine(job.logFile, `Cancel not confirmed: ${stopped.detail}.`);
-      return report(job, { ...result, confirmed: false, reason: stopped.reason, pid: stopped.pid, detail: stopped.detail });
+  const hadOpenCancel = Boolean(job.cancelRequestedAt);
+  const stopped = await stopJobWork(cwd, workspaceRoot, jobId, {
+    turnTimeoutMs: interrupt.attempted && !interrupt.ended ? SHARED_TURN_RETRY_MS : SHARED_TURN_MS,
+    ...stop
+  });
+  if (stopped.ended) {
+    if (lost && !hadOpenCancel && !stopped.forced && !stopped.interrupted) {
+      job = updateOpen(workspaceRoot, jobId, () => ({ appServerPid: null, appServerMarker: null, cancelProblem: null }));
+      return report(job, { alreadyFinished: true });
     }
+    job = updateOpen(workspaceRoot, jobId, () => ({ ...cancelledFields(), cancelRequestedAt: job.cancelRequestedAt ?? requestedAt }));
+    if (job.status === "cancelled") {
+      appendLogLine(job.logFile, lost ? "Cancelled by user: stopped what its lost worker had left running." : "Cancelled by user.");
+    }
+    return report(job, { ...result, interrupted: result.interrupted || Boolean(stopped.interrupted), forced: stopped.forced, pidReused: stopped.pidReused });
+  }
+
+  const { reason, detail, pid, processes, unlisted } = stopped;
+  job = updateOpen(workspaceRoot, jobId, () => ({
+    cancelRequestedAt: job.cancelRequestedAt ?? requestedAt,
+    cancelling: null,
+    cancelProblem: { reason, detail, at: nowIso(), processes, unlisted }
+  }));
+  if (!isOpen(job)) {
     return report(job, result);
   }
-  job = updateUnfinished(workspaceRoot, jobId, cancelledFields);
-  appendLogLine(job.logFile, "Cancelled by user.");
-  return report(job, { ...result, interrupted: result.interrupted || Boolean(stopped.interrupted), forced: stopped.forced, pidReused: stopped.pidReused });
+  appendLogLine(job.logFile, `Cancel not confirmed: ${detail}.`);
+  // If the worker is gone by now, say so at once, as the next status call would.
+  reconcileActiveJobs(workspaceRoot);
+  job = readJob(workspaceRoot, jobId);
+  // The last of it can end between the check and this moment; then the job is recorded as cancelled.
+  return report(job, job.status === "cancelled" ? { ...result, forced: true } : { ...result, confirmed: false, reason, pid, detail });
 }

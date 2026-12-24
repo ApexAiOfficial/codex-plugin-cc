@@ -44,6 +44,8 @@ const CLOSE_TERM_MS = 50;
 const CLOSE_KILL_MS = 2000;
 const CLOSE_DEADLINE_MS = 4000;
 const CLOSE_DESCENDANT_GRACE_MS = 1000;
+// How long a broker connection may take to close before it is cut.
+const BROKER_CLOSE_MS = 1000;
 
 /** Wall-clock budget for one request; 0 disables. command/exec runs to completion before replying. */
 export function resolveRpcTimeoutMs(method, params, override) {
@@ -406,8 +408,15 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
   }
 
   async initialize() {
+    // `connectTimeoutMs` bounds both steps: a wedged broker accepts the connection and never answers.
+    const timeoutMs = this.options.connectTimeoutMs;
     await new Promise((resolve, reject) => {
       const target = parseBrokerEndpoint(this.endpoint);
+      if (timeoutMs) {
+        const timer = setTimeout(() => reject(new Error(`the shared Codex runtime did not accept a connection within ${timeoutMs}ms`)), timeoutMs);
+        void this.exitPromise.then(() => clearTimeout(timer));
+        timer.unref?.();
+      }
       this.socket = net.createConnection({ path: target.path });
       this.socket.setEncoding("utf8");
       this.socket.on("connect", resolve);
@@ -425,10 +434,14 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
       });
     });
 
-    await this.request("initialize", {
-      clientInfo: this.options.clientInfo ?? DEFAULT_CLIENT_INFO,
-      capabilities: this.options.capabilities ?? DEFAULT_CAPABILITIES
-    });
+    await this.request(
+      "initialize",
+      {
+        clientInfo: this.options.clientInfo ?? DEFAULT_CLIENT_INFO,
+        capabilities: this.options.capabilities ?? DEFAULT_CAPABILITIES
+      },
+      timeoutMs ? { timeoutMs } : {}
+    );
     this.notify("initialized", {});
   }
 
@@ -439,10 +452,13 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
     }
 
     this.closed = true;
+    // A wedged broker never closes its end, and an open socket would keep this process alive.
+    const timer = setTimeout(() => this.socket?.destroy(), BROKER_CLOSE_MS);
     if (this.socket) {
       this.socket.end();
     }
     await this.exitPromise;
+    clearTimeout(timer);
   }
 
   sendMessage(message) {
@@ -471,7 +487,14 @@ export class CodexAppServerClient {
     const client = brokerEndpoint
       ? new BrokerCodexAppServerClient(cwd, { ...options, brokerEndpoint })
       : new SpawnedCodexAppServerClient(cwd, options);
-    await client.initialize();
+    try {
+      await client.initialize();
+    } catch (error) {
+      if (client instanceof BrokerCodexAppServerClient) {
+        client.socket?.destroy();
+      }
+      throw error;
+    }
     return client;
   }
 }

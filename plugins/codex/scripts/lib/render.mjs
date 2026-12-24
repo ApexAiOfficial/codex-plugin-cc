@@ -134,7 +134,7 @@ function pushJobDetails(lines, job, options = {}) {
   if (job.phase) {
     lines.push(`  Phase: ${job.phase}`);
   }
-  if (job.cancelRequestedAt && (job.status === "queued" || job.status === "running")) {
+  if (job.cancelProblem || (job.cancelRequestedAt && (job.status === "queued" || job.status === "running"))) {
     lines.push(`  Cancel requested, not confirmed${job.cancelProblem?.detail ? `: ${job.cancelProblem.detail}` : ""}`);
   }
   if (options.showElapsed && job.elapsed) {
@@ -153,7 +153,7 @@ function pushJobDetails(lines, job, options = {}) {
   if (job.logFile && options.showLog) {
     lines.push(`  Log: ${job.logFile}`);
   }
-  if ((job.status === "queued" || job.status === "running") && options.showCancelHint) {
+  if ((job.cancelProblem || job.status === "queued" || job.status === "running") && options.showCancelHint) {
     lines.push(`  Cancel: /codex:cancel ${job.id}`);
   }
   if (job.status !== "queued" && job.status !== "running" && options.showResultHint) {
@@ -514,8 +514,13 @@ export function renderStoredJobResult(job, storedJob) {
 export function renderCancelReport({ job, confirmed, alreadyFinished = false, detail = null, pidReused = false }) {
   const lines = ["# Codex Cancel", ""];
   if (!confirmed) {
-    lines.push(`Not cancelled yet: ${job.id} could not be confirmed as stopped.`, "", `- Reason: ${detail}.`);
-    lines.push(`- The job stays ${job.status}. Run \`/codex:cancel ${job.id}\` again, or look at that process yourself.`);
+    lines.push(`Not cancelled yet: ${job.id} could not be confirmed as stopped.`, "", `- Reason: ${String(detail ?? "unknown").replace(/\.+$/, "")}.`);
+    lines.push(
+      job.status === "failed"
+        ? "- Its worker is gone, so the job is recorded as failed. The cancel stays open and `/codex:status` shows it."
+        : `- The job stays ${job.status}.`
+    );
+    lines.push(`- Run \`/codex:cancel ${job.id}\` again, or look at that process yourself.`);
   } else if (alreadyFinished) {
     lines.push(`Nothing to cancel: ${job.id} had already ended (${job.status}).`, "");
   } else if (job.status !== "cancelled") {
