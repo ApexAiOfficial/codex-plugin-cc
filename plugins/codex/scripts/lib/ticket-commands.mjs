@@ -286,6 +286,14 @@ export function syncTicket(workspaceRoot, ticket) {
   return finalizeTicketTurn(workspaceRoot, ticket.id, job);
 }
 
+/** While the cancel of a ticket's last turn is open, that turn may still write; nothing may build on it. */
+function assertNoOpenCancel(workspaceRoot, ticket) {
+  const problem = ticket.lastJobId ? readStoredJob(workspaceRoot, ticket.lastJobId)?.cancelProblem : null;
+  if (problem) {
+    throw new Error(`The last turn of ${ticket.id} may still be running: ${problem.detail}. Run \`cancel ${ticket.id}\` again first.`);
+  }
+}
+
 /** Serialize operations that change a ticket's workspace (followup, integrate, close). */
 function withTicketOperationLock(workspaceRoot, ticketId, fn) {
   return withFileLock(path.join(resolveTicketsDir(workspaceRoot), `${ticketId}.op.lock`), fn);
@@ -323,6 +331,7 @@ function launchTicketTurn(workspaceRoot, ticketId, { feedback = null, attachVeri
       if (current.state === "running" || current.activeJobId) {
         throw new Error(`Ticket ${ticketId} already has a running turn. Redirect it with \`steer ${ticketId} "…"\` or wait for it.`);
       }
+      assertNoOpenCancel(workspaceRoot, current);
     }
     const base = create ?? current;
     const turn = (base.turns?.length ?? 0) + 1;
@@ -1084,6 +1093,7 @@ function integrateTicket(workspaceRoot, ticket, options, ctx) {
   if (!fs.existsSync(ticket.workdir)) {
     throw new Error(`The worktree for ${ticket.id} no longer exists at ${ticket.workdir}.`);
   }
+  assertNoOpenCancel(workspaceRoot, ticket);
   const headNow = readHead(workspaceRoot);
   const result = integrateWorktree({
     repoRoot: workspaceRoot,
@@ -1163,6 +1173,7 @@ function closeTicket(workspaceRoot, ticket, options) {
   }
   const removeWorktree = Boolean(ticket.worktree && !ticket.worktree.removedAt && ((decision === "accepted" && !options["keep-worktree"]) || options.purge));
   if (removeWorktree) {
+    assertNoOpenCancel(workspaceRoot, ticket);
     removeTicketWorktree({ repoRoot: workspaceRoot, worktree: ticket.worktree, ticketId: ticket.id, worktreesRoot });
   }
   unpinCapacityThreads([ticket.threadId, ...(ticket.threadHistory ?? []).map((entry) => entry.previousThreadId)]);
@@ -1303,7 +1314,9 @@ export function resolveTicketJob(workspaceRoot, reference) {
   if (!ticket) {
     return null;
   }
-  return syncTicket(workspaceRoot, ticket).activeJobId ?? null;
+  const { activeJobId, lastJobId } = syncTicket(workspaceRoot, ticket);
+  // Without a running turn its last job is meant: a cancel that is still open there can be repeated.
+  return activeJobId ?? lastJobId ?? null;
 }
 
 /** Bring a ticket's own record in line after its job was cancelled. */

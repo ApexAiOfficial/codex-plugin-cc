@@ -1,5 +1,7 @@
 // Modified by ApexAiOfficial from the original in openai/codex-plugin-cc (Apache-2.0). See NOTICE.
 
+import { cancelUnderWay } from "./tracked-jobs.mjs";
+
 function severityRank(severity) {
   switch (severity) {
     case "critical":
@@ -134,7 +136,10 @@ function pushJobDetails(lines, job, options = {}) {
   if (job.phase) {
     lines.push(`  Phase: ${job.phase}`);
   }
-  if (job.cancelProblem || (job.cancelRequestedAt && (job.status === "queued" || job.status === "running"))) {
+  if (cancelUnderWay(job)) {
+    // Until it is done, what is on record is not its outcome.
+    lines.push("  Cancel under way");
+  } else if (job.cancelProblem || (job.cancelRequestedAt && (job.status === "queued" || job.status === "running"))) {
     lines.push(`  Cancel requested, not confirmed${job.cancelProblem?.detail ? `: ${job.cancelProblem.detail}` : ""}`);
   }
   if (options.showElapsed && job.elapsed) {
@@ -511,16 +516,20 @@ export function renderStoredJobResult(job, storedJob) {
   return `${lines.join("\n").trimEnd()}\n`;
 }
 
-export function renderCancelReport({ job, confirmed, alreadyFinished = false, detail = null, pidReused = false }) {
+export function renderCancelReport({ job, confirmed, alreadyFinished = false, closed = false, detail = null, pidReused = false }) {
   const lines = ["# Codex Cancel", ""];
   if (!confirmed) {
-    lines.push(`Not cancelled yet: ${job.id} could not be confirmed as stopped.`, "", `- Reason: ${String(detail ?? "unknown").replace(/\.+$/, "")}.`);
-    lines.push(
-      job.status === "failed"
-        ? "- Its worker is gone, so the job is recorded as failed. The cancel stays open and `/codex:status` shows it."
-        : `- The job stays ${job.status}.`
-    );
-    lines.push(`- Run \`/codex:cancel ${job.id}\` again, or look at that process yourself.`);
+    lines.push(`Not cancelled${closed ? "" : " yet"}: ${job.id} could not be confirmed as stopped.`, "", `- Reason: ${String(detail ?? "unknown").replace(/\.+$/, "")}.`);
+    if (closed) {
+      lines.push("- Everything that can be checked from here is gone, so the job is closed as failed. Look for leftover Codex processes yourself.");
+    } else {
+      lines.push(
+        job.status === "failed"
+          ? "- Its worker is gone, so the job is recorded as failed. The cancel stays open and `/codex:status` shows it."
+          : `- The job stays ${job.status}.`,
+        `- Run \`/codex:cancel ${job.id}\` again, or look at that process yourself.`
+      );
+    }
   } else if (alreadyFinished) {
     lines.push(`Nothing to cancel: ${job.id} had already ended (${job.status}).`, "");
   } else if (job.status !== "cancelled") {

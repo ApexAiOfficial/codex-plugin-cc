@@ -97,6 +97,8 @@ export function describeOutcome(outcome) {
       return "stopped: Codex authentication failed (run /codex:setup)";
     case "worker-lost":
       return "worker process died without a result";
+    case "cancel-unconfirmed":
+      return "cancelled, but it could not be confirmed that everything it started has ended";
     default:
       return outcome ?? "unknown";
   }
@@ -125,6 +127,7 @@ export function suggestNextSteps(ticket, outcome, companion) {
     case "quota":
     case "transient":
     case "worker-lost":
+    case "cancel-unconfirmed":
     case "cancelled":
       return [`Continue the same thread when ready: \`${cmd(`followup ${id}`)}\`, or \`${cmd(`close ${id} --abandoned --reason "…"`)}\`.`];
     default:

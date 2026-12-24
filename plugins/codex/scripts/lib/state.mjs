@@ -39,6 +39,7 @@ const INDEX_FIELDS = [
   "appServerPid",
   "appServerMarker",
   "cancelRequestedAt",
+  "cancelling",
   "cancelProblem",
   "logFile",
   "errorMessage",

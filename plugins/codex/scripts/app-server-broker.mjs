@@ -117,6 +117,8 @@ async function main() {
   const endedTurns = new Map();
   // Subagent threads whose first turn has not been announced yet.
   const subagentsBeforeTurn = new Set();
+  // Parent of each subagent thread seen here, so a cancel can ask for the turns under its own thread.
+  const parentThreads = new Map();
   // Sockets with a request awaiting the app-server's answer.
   const requestsInFlight = new Set();
 
@@ -146,31 +148,52 @@ async function main() {
   /**
    * Interrupt the turn of a thread nobody owns any more: its client was killed or cancelled, so no
    * one would get the result, and a turn that may write must not go on unseen. A turn that is known
-   * to come but does not run yet is waited for, a moment only.
+   * to come but does not run yet is waited for, a moment only. False when Codex refused.
    */
   async function interruptOrphanTurn(threadId, unowned) {
     const settled = Date.now() + ORPHAN_TURN_SETTLE_MS;
     while (unowned()) {
       const turn = activeTurns.get(threadId);
       if (!turn && !subagentsBeforeTurn.has(threadId)) {
-        return;
+        return true;
       }
       if (turn) {
         try {
           await appClient.request("turn/interrupt", { threadId, turnId: turn.turnId }, { timeoutMs: ORPHAN_INTERRUPT_MS });
-          return;
+          return true;
         } catch (error) {
           const notRunningYet = /no active turn/i.test(error.message) && !turn.running && Date.now() < settled;
           if (!notRunningYet) {
             process.stderr.write(`[broker] turn/interrupt ${turn.turnId} on ${threadId} failed: ${error.message}\n`);
-            return;
+            return false;
           }
         }
       } else if (Date.now() >= settled) {
-        return;
+        return true;
       }
       await new Promise((resolve) => setTimeout(resolve, ORPHAN_TURN_POLL_MS));
     }
+    return true;
+  }
+
+  /**
+   * The turns of the subagents under a thread that are not known to have ended, `turnId` null for one
+   * that has not started its first. Whether they still run is for Codex to say.
+   */
+  function openSubagentTurns(rootThreadId) {
+    const isUnderRoot = (threadId) => {
+      const seen = new Set();
+      for (let parent = parentThreads.get(threadId); parent && !seen.has(parent); parent = parentThreads.get(parent)) {
+        if (parent === rootThreadId) {
+          return true;
+        }
+        seen.add(parent);
+      }
+      return false;
+    };
+    return [...parentThreads.keys()]
+      .filter((threadId) => (activeTurns.has(threadId) || subagentsBeforeTurn.has(threadId)) && isUnderRoot(threadId))
+      .map((threadId) => ({ threadId, turnId: activeTurns.get(threadId)?.turnId ?? null }));
   }
 
   function unsubscribeWhenUnowned(threadId) {
@@ -179,12 +202,14 @@ async function main() {
       if (!unowned()) {
         return;
       }
-      await interruptOrphanTurn(threadId, unowned);
+      const interrupted = await interruptOrphanTurn(threadId, unowned);
       if (!unowned()) {
         return;
       }
       threadOwners.delete(threadId);
-      activeTurns.delete(threadId);
+      if (interrupted) {
+        activeTurns.delete(threadId);
+      }
       endedTurns.delete(threadId);
       subagentsBeforeTurn.delete(threadId);
       try {
@@ -262,6 +287,9 @@ async function main() {
       // A subagent belongs to its parent's owners only, never to whichever client happens to be
       // streaming when it starts; a top-level thread belongs to the socket receiving the stream.
       const owners = parentThreadId ? [...(threadOwners.get(parentThreadId) ?? [])] : target ? [target] : [];
+      if (parentThreadId) {
+        parentThreads.set(threadId, parentThreadId);
+      }
       if (parentThreadId && !activeTurns.has(threadId) && !endedTurns.has(threadId)) {
         subagentsBeforeTurn.add(threadId);
       }
@@ -393,6 +421,12 @@ async function main() {
         }
 
         if (message.id === undefined) {
+          continue;
+        }
+
+        if (message.method === "broker/subagentTurns") {
+          // Answered from what the broker has seen, so also while another client's turn is running.
+          send(socket, { id: message.id, result: { turns: openSubagentTurns(message.params?.threadId) } });
           continue;
         }
 

@@ -276,9 +276,9 @@ Examples:
 
 Cancels an active Codex job.
 
-It asks Codex to end the turn, stops what is left of the job, and says "Cancelled" only once that has really ended.
+It asks Codex to end the turn and those of its subagents, stops what is left of the job, and says "Cancelled" only once that has really ended.
 If the end cannot be confirmed (for example, because a process cannot be verified as the job's own), it says "Not cancelled yet" with the reason, leaves that process alone, and keeps the request open so you can run the command again.
-`/codex:status` shows such an open request. If the job's own process is gone by then, the job is listed as failed.
+`/codex:status` shows such an open request. If the job's own process is gone by then, the job is listed as failed. A ticket can be cancelled again by its name, and takes no follow-up until then.
 
 A review or task that runs in the foreground ends with its command: if the command is stopped, its Codex turn is interrupted too. Use `--background` for work that should go on.
 

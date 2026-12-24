@@ -24,6 +24,8 @@ const PS_ENV = { LC_ALL: "C", TZ: "UTC" };
 // Windows has no cheap start time to record, so the marker is the moment the process was known to
 // hold its pid. Whoever got the pid later was created later.
 const SEEN_MARKER = "seen:";
+// A process found in the Windows process table is recorded with its exact creation time instead.
+const CREATED_MARKER = "created:";
 const SEEN_SLACK_MS = 2000;
 
 // Output cap for one captured command (stdout and stderr each). An explicit `maxBuffer: undefined`
@@ -139,21 +141,23 @@ function readPsStartTime(pid, options, env) {
   return !result.error && result.status === 0 ? result.stdout.trim() : "";
 }
 
-/**
- * Creation time (epoch ms) and command line of a live Windows process, or null when unreadable or
- * when `options.deadline` (epoch ms) leaves no time to ask.
- */
-function readWindowsProcess(pid, options = {}) {
+/** Output lines of a PowerShell query, or null when it failed or `options.deadline` (epoch ms) leaves no time for it. */
+function queryPowerShell(script, options) {
   const timeout = Math.min(WINDOWS_QUERY_MS, (options.deadline ?? Infinity) - Date.now());
   if (timeout < WINDOWS_QUERY_MIN_MS) {
     return null;
   }
-  const script = `$p = Get-CimInstance Win32_Process -Filter "ProcessId=${pid}"; if ($p) { ([DateTimeOffset]$p.CreationDate).ToUnixTimeMilliseconds(); $p.CommandLine }`;
   const result = (options.runCommandImpl ?? runCommand)("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
     shell: false,
     timeout
   });
-  const [created, ...rest] = !result.error && result.status === 0 ? result.stdout.trim().split(/\r?\n/) : [];
+  return !result.error && result.status === 0 ? result.stdout.trim().split(/\r?\n/) : null;
+}
+
+/** Creation time (epoch ms) and command line of a live Windows process, or null when they cannot be read. */
+function readWindowsProcess(pid, options = {}) {
+  const script = `$p = Get-CimInstance Win32_Process -Filter "ProcessId=${pid}"; if ($p) { ([DateTimeOffset]$p.CreationDate).ToUnixTimeMilliseconds(); $p.CommandLine }`;
+  const [created, ...rest] = queryPowerShell(script, options) ?? [];
   return /^\d+$/.test(created ?? "") ? { createdMs: Number(created), commandLine: rest.join("\n").trim() || null } : null;
 }
 
@@ -190,6 +194,10 @@ export function probeProcessIdentity(pid, marker, options = {}) {
   if ((options.platform ?? process.platform) === "linux" && isLinuxZombie(pid)) {
     // Exited, and only waiting for its parent to reap it.
     return "gone";
+  }
+  if (marker?.startsWith(CREATED_MARKER)) {
+    const found = readWindowsProcess(pid, options);
+    return !found ? "unknown" : marker === `${CREATED_MARKER}${found.createdMs}` ? "same" : "different";
   }
   if (marker?.startsWith(SEEN_MARKER)) {
     const found = readWindowsProcess(pid, options);
@@ -298,8 +306,10 @@ export function terminateProcessTree(pid, options = {}) {
       return { attempted: true, delivered: true, method: "taskkill", result };
     }
 
+    // One message per process: a child that is already gone must not hide another that was refused.
     const combinedOutput = `${result.stderr}\n${result.stdout}`.trim();
-    if (!result.error && (result.status === TASKKILL_NOT_FOUND || looksLikeMissingProcessMessage(combinedOutput))) {
+    const othersLeft = !result.error && survivorsOfTaskkill(result, options)?.some((entry) => entry.pid !== pid);
+    if (!result.error && !othersLeft && (result.status === TASKKILL_NOT_FOUND || looksLikeMissingProcessMessage(combinedOutput))) {
       return { attempted: true, delivered: false, method: "taskkill", result };
     }
     if (!result.error && !(options.isAliveImpl ?? isProcessAlive)(pid)) {
@@ -360,7 +370,7 @@ async function waitUntilGone(pid, marker, timeoutMs, options) {
   const deadline = Date.now() + Math.max(0, timeoutMs);
   // Identity was verified before signalling; while waiting, a start-marker check is cheap, but on
   // Windows every check is a PowerShell process, so there only liveness is polled.
-  const cheapMarker = marker?.startsWith(SEEN_MARKER) ? null : marker;
+  const cheapMarker = marker?.startsWith(SEEN_MARKER) || marker?.startsWith(CREATED_MARKER) ? null : marker;
   const probeOptions = cheapMarker ? options : { ...options, commandHint: null };
   for (;;) {
     const identity = probeProcessIdentity(pid, cheapMarker, probeOptions);
@@ -412,7 +422,9 @@ export async function stopRecordedProcessTree(pid, marker, options = {}) {
   }
   const tree = options.tree ?? true;
   // Listed while they can still be found: once their parent is gone they belong to init.
-  const descendants = tree ? listDescendantProcesses(pid, options) : [];
+  const windows = (options.platform ?? process.platform) === "win32";
+  // taskkill /T finds the tree itself, and names what it could not stop.
+  const descendants = tree && !windows ? (listDescendantProcesses(pid, options) ?? []) : [];
   const finish = async (outcome) => {
     const { left } = await stopListedProcesses(descendants, { ...options, graceMs: options.descendantGraceMs ?? STOP_KILL_WAIT_MS });
     return left.length > 0 ? { stopped: false, reason: "children-running", processes: left } : { stopped: true, ...outcome };
@@ -434,10 +446,9 @@ export async function stopRecordedProcessTree(pid, marker, options = {}) {
       : { stopped: false, reason: "children-running", processes, error: formatCommandFailure(sent.result) };
   }
   if (await waitUntilGone(pid, marker, options.graceMs ?? STOP_GRACE_MS, options)) {
-    return finish({ method: sent.method });
+    return finish({ method: sent.method, ...(windows && tree && sent.delivered ? { wholeTree: true } : {}) });
   }
-  const platform = options.platform ?? process.platform;
-  if (platform !== "win32" && probeProcessIdentity(pid, marker, options) === "same") {
+  if (!windows && probeProcessIdentity(pid, marker, options) === "same") {
     forceKillTree(pid, options.killImpl ?? process.kill.bind(process), tree);
     if (await waitUntilGone(pid, marker, options.killWaitMs ?? STOP_KILL_WAIT_MS, options)) {
       return finish({ method: "SIGKILL" });
@@ -449,17 +460,20 @@ export async function stopRecordedProcessTree(pid, marker, options = {}) {
 /**
  * Every live descendant of `pid` (its children, their children, and so on), each with a start
  * marker so it can be signalled later without hitting a recycled pid. Descendants without a marker
- * are left out (fail closed). Unix only: on Windows `taskkill /T` already stops a whole tree, so
- * the list is empty there. Best effort: a process table that cannot be read gives an empty list.
+ * are left out (fail closed). Null when the process table cannot be read: then there may be some.
  */
 export function listDescendantProcesses(pid, options = {}) {
-  const platform = options.platform ?? process.platform;
-  if (!Number.isInteger(pid) || pid <= 0 || platform === "win32") {
+  if (!Number.isInteger(pid) || pid <= 0) {
     return [];
   }
-  const table = readProcessTable(platform, options);
+  const table = readProcessTable(options.platform ?? process.platform, options);
+  if (!table) {
+    return null;
+  }
+  const created = new Map();
   const children = new Map();
   for (const entry of table) {
+    created.set(entry.pid, entry.createdMs);
     if (!children.has(entry.ppid)) {
       children.set(entry.ppid, []);
     }
@@ -470,7 +484,9 @@ export function listDescendantProcesses(pid, options = {}) {
   const queue = [pid];
   while (queue.length > 0) {
     for (const entry of children.get(queue.shift()) ?? []) {
-      if (seen.has(entry.pid)) {
+      // Windows keeps the parent's pid after the parent is gone, and a pid is used again: a process
+      // older than its "parent" is not its child.
+      if (seen.has(entry.pid) || entry.createdMs < created.get(entry.ppid)) {
         continue;
       }
       seen.add(entry.pid);
@@ -483,13 +499,14 @@ export function listDescendantProcesses(pid, options = {}) {
   return found;
 }
 
+/** @returns {Array<{ pid: number, ppid: number, marker: string | null, createdMs?: number }> | null} */
 function readProcessTable(platform, options = {}) {
   if (platform === "linux") {
     let names;
     try {
       names = fs.readdirSync("/proc");
     } catch {
-      return [];
+      return null;
     }
     const table = [];
     for (const name of names) {
@@ -507,13 +524,27 @@ function readProcessTable(platform, options = {}) {
     }
     return table;
   }
+  const table = [];
+  if (platform === "win32") {
+    const lines = queryPowerShell(
+      'Get-CimInstance Win32_Process | Where-Object CreationDate | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId) $(([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds())" }',
+      options
+    );
+    for (const line of lines ?? []) {
+      const match = /^\s*(\d+) (\d+) (\d+)\s*$/.exec(line);
+      if (match) {
+        table.push({ pid: Number(match[1]), ppid: Number(match[2]), createdMs: Number(match[3]), marker: `${CREATED_MARKER}${match[3]}` });
+      }
+    }
+    // There are always processes: an empty table is an answer that could not be read.
+    return table.length > 0 ? table : null;
+  }
   // One call for the whole table, start times included: a `ps` per process would block for long
   // with many MCP servers. The start time is the same text `ps -o lstart= -p <pid>` prints.
   const result = (options.runCommandImpl ?? runCommand)("ps", ["-A", "-o", "pid=,ppid=,lstart="], { shell: false, env: { ...process.env, ...PS_ENV } });
   if (result.status !== 0) {
-    return [];
+    return null;
   }
-  const table = [];
   for (const line of result.stdout.split("\n")) {
     const match = /^\s*(\d+)\s+(\d+)\s+(\S.*?)\s*$/.exec(line);
     if (match) {

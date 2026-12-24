@@ -1119,13 +1119,90 @@ const END_TURN_POLL_MS = 200;
 // Codex answers turn/start before the turn is active, and refuses to interrupt it in between. So
 // "not active" is proof only once it has held this long.
 const END_TURN_SETTLE_MS = 1000;
+// The broker waits as long for the first turn of a subagent nobody owns any more.
+const SUBAGENT_TURN_WAIT_MS = 2000;
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
- * End a job's turn on the workspace's shared broker. `interrupted` says that this call ended it,
- * `ended` that it is proven not to run (any more): Codex answers turn/interrupt only after the turn
- * has ended, and refuses it when no such turn is active. Without a recorded turn id (the job stopped
- * before Codex answered) the thread's own status is the proof; the broker interrupts a turn whose
- * client is gone. Bounded by `timeoutMs`, connecting included.
+ * End one turn through the broker, or see that it is over. Without a turn id (the job stopped before
+ * Codex answered) the thread's own status is the proof.
+ */
+async function endTurn(client, { threadId, turnId }, deadline) {
+  let detail = "no answer";
+  let inactiveSince = null;
+  while (Date.now() < deadline) {
+    const options = { timeoutMs: Math.max(1, deadline - Date.now()) };
+    let inactive = false;
+    try {
+      if (turnId) {
+        await client.request("turn/interrupt", { threadId, turnId }, options);
+        return { ended: true, interrupted: true, detail: `Interrupted ${turnId} on ${threadId}.` };
+      }
+      const { thread } = await client.request("thread/read", { threadId }, options);
+      inactive = thread?.status?.type !== "active";
+      detail = `thread ${threadId} is ${inactive ? "not" : "still"} active`;
+    } catch (error) {
+      detail = error instanceof Error ? error.message : String(error);
+      if (TURN_OVER.test(detail)) {
+        return { ended: true, interrupted: false, detail };
+      }
+      inactive = TURN_NOT_ACTIVE.test(detail);
+      if (!inactive && error?.rpcCode !== BROKER_BUSY_RPC_CODE) {
+        return { ended: false, interrupted: false, detail };
+      }
+    }
+    inactiveSince = inactive ? (inactiveSince ?? Date.now()) : null;
+    if (inactive && Date.now() - inactiveSince >= END_TURN_SETTLE_MS) {
+      return { ended: true, interrupted: false, detail };
+    }
+    await sleep(END_TURN_POLL_MS);
+  }
+  return { ended: false, interrupted: false, detail };
+}
+
+/**
+ * End the turns of the subagents under `threadId`: interrupting a turn does not end those it started.
+ * Returns why one of them may still run, or null once none does. A subagent that is there but has no
+ * turn yet is waited for, a moment only.
+ */
+async function endSubagentTurns(client, threadId, deadline) {
+  const over = new Set();
+  const turnsExpectedUntil = Date.now() + SUBAGENT_TURN_WAIT_MS;
+  let detail = "no answer about its subagents";
+  while (Date.now() < deadline) {
+    let turns;
+    try {
+      ({ turns } = await client.request("broker/subagentTurns", { threadId }, { timeoutMs: Math.max(1, deadline - Date.now()) }));
+    } catch (error) {
+      // A broker started by an older version does not know the question, and keeps no such list.
+      return error?.rpcCode ? null : error instanceof Error ? error.message : String(error);
+    }
+    const open = (turns ?? []).filter((turn) => !over.has(`${turn.threadId} ${turn.turnId}`));
+    if (open.length === 0) {
+      return null;
+    }
+    const outcomes = await Promise.all(open.filter((turn) => turn.turnId).map(async (turn) => ({ turn, ...(await endTurn(client, turn, deadline)) })));
+    for (const { turn, ended, detail: reason } of outcomes) {
+      if (!ended) {
+        return `subagent turn ${turn.turnId}: ${reason}`;
+      }
+      over.add(`${turn.threadId} ${turn.turnId}`);
+    }
+    if (outcomes.length === 0 && Date.now() >= turnsExpectedUntil) {
+      return null;
+    }
+    detail = `subagent thread ${open[0].threadId} has not started its turn yet`;
+    await sleep(END_TURN_POLL_MS);
+  }
+  return detail;
+}
+
+/**
+ * End a job's turn on the workspace's shared broker, and those of its subagents. `interrupted` says
+ * that this call ended the job's own turn, `ended` that none of them is running any more: Codex answers
+ * turn/interrupt only after the turn has ended, and refuses it when no such turn is active. Bounded by
+ * `timeoutMs`, connecting included.
  */
 export async function endSharedTurn(cwd, { threadId = null, turnId = null }, { timeoutMs = 8000 } = {}) {
   const outcome = (ended, interrupted, detail) => ({ attempted: Boolean(threadId), ended, interrupted, detail });
@@ -1135,38 +1212,14 @@ export async function endSharedTurn(cwd, { threadId = null, turnId = null }, { t
   }
   const deadline = Date.now() + timeoutMs;
   let client = null;
-  let detail = "no answer";
-  let inactiveSince = null;
   try {
     client = await CodexAppServerClient.connect(cwd, { brokerEndpoint, connectTimeoutMs: timeoutMs });
-    while (Date.now() < deadline) {
-      const options = { timeoutMs: Math.max(1, deadline - Date.now()) };
-      let inactive = false;
-      try {
-        if (turnId) {
-          await client.request("turn/interrupt", { threadId, turnId }, options);
-          return outcome(true, true, `Interrupted ${turnId} on ${threadId}.`);
-        }
-        const { thread } = await client.request("thread/read", { threadId }, options);
-        inactive = thread?.status?.type !== "active";
-        detail = `thread ${threadId} is ${inactive ? "not" : "still"} active`;
-      } catch (error) {
-        detail = error instanceof Error ? error.message : String(error);
-        if (TURN_OVER.test(detail)) {
-          return outcome(true, false, detail);
-        }
-        inactive = TURN_NOT_ACTIVE.test(detail);
-        if (!inactive && error?.rpcCode !== BROKER_BUSY_RPC_CODE) {
-          return outcome(false, false, detail);
-        }
-      }
-      inactiveSince = inactive ? (inactiveSince ?? Date.now()) : null;
-      if (inactive && Date.now() - inactiveSince >= END_TURN_SETTLE_MS) {
-        return outcome(true, false, detail);
-      }
-      await new Promise((resolve) => setTimeout(resolve, END_TURN_POLL_MS));
+    const own = await endTurn(client, { threadId, turnId }, deadline);
+    if (!own.ended) {
+      return outcome(false, false, own.detail);
     }
-    return outcome(false, false, detail);
+    const open = await endSubagentTurns(client, threadId, deadline);
+    return open ? outcome(false, own.interrupted, open) : outcome(true, own.interrupted, own.detail);
   } catch (error) {
     // A broker that is gone took its app-server, and so the turn, with it.
     return outcome(BROKER_GONE_CODES.has(error?.code), false, error instanceof Error ? error.message : String(error));

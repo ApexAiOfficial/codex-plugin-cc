@@ -360,7 +360,7 @@ const CANCEL_LEASE_MS = 2 * 60 * 1000;
  * True while a cancel is at work on the job. It stops the worker before it checks the rest, so a job
  * whose worker is gone is not lost then: the cancel records the outcome itself.
  */
-function cancelUnderWay(job) {
+export function cancelUnderWay(job) {
   const by = job.cancelling;
   return Boolean(by) && isProcessAlive(by.pid) && Date.now() - Date.parse(by.at) < CANCEL_LEASE_MS;
 }
@@ -421,7 +421,14 @@ function lostWorkerFields(job) {
  * Returns the ids that were reconciled.
  */
 export function reconcileActiveJobs(workspaceRoot) {
-  const candidates = listJobs(workspaceRoot).filter((job) => ACTIVE_JOB_STATUSES.has(job.status) && isWorkerDead(job));
+  // Identity checks can take seconds each on Windows, so all of them come before the lock: workers
+  // that are recording their results wait for the same one.
+  const candidates = listJobs(workspaceRoot)
+    .filter((job) => ACTIVE_JOB_STATUSES.has(job.status) && isWorkerDead(job))
+    .map((job) => {
+      const seen = { ...job, ...readStoredJobOrNull(workspaceRoot, job.id) };
+      return { seen, lost: ACTIVE_JOB_STATUSES.has(seen.status) && !cancelUnderWay(seen) ? lostWorkerFields(seen) : null };
+    });
   if (candidates.length === 0) {
     return [];
   }
@@ -429,9 +436,9 @@ export function reconcileActiveJobs(workspaceRoot) {
   const reconciled = [];
   withStateLock(workspaceRoot, () => {
     const fresh = new Map(listJobs(workspaceRoot).map((job) => [job.id, job]));
-    for (const candidate of candidates) {
-      const job = fresh.get(candidate.id);
-      if (!job || !ACTIVE_JOB_STATUSES.has(job.status) || !isWorkerDead(job)) {
+    for (const { seen, lost } of candidates) {
+      const job = fresh.get(seen.id);
+      if (!job || !ACTIVE_JOB_STATUSES.has(job.status)) {
         continue;
       }
       const stored = readStoredJobOrNull(workspaceRoot, job.id);
@@ -449,10 +456,10 @@ export function reconcileActiveJobs(workspaceRoot) {
         reconciled.push(job.id);
         continue;
       }
-      if (cancelUnderWay(stored ?? job)) {
+      if (!lost || !sameEvidence(seen, { ...job, ...stored })) {
+        // A cancel is at work on it, or the record has changed since it was checked: next time.
         continue;
       }
-      const lost = lostWorkerFields({ ...job, ...stored });
       writeJobFile(workspaceRoot, job.id, { ...(stored ?? job), ...lost });
       upsertJob(workspaceRoot, { id: job.id, ...lost });
       appendLogLine(job.logFile, lost.errorMessage);
@@ -460,4 +467,11 @@ export function reconcileActiveJobs(workspaceRoot) {
     }
   });
   return reconciled;
+}
+
+/** True while everything lostWorkerFields was decided on still stands. */
+function sameEvidence(before, now) {
+  const evidence = ({ status, pid, pidMarker, control, appServerPid, appServerMarker, cancelRequestedAt, cancelling, cancelProblem }) =>
+    JSON.stringify([status, pid, pidMarker, control, appServerPid, appServerMarker, cancelRequestedAt, cancelling, cancelProblem].map((value) => value ?? null));
+  return evidence(before) === evidence(now);
 }
