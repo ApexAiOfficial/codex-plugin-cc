@@ -183,6 +183,13 @@ function emitTurnCompletedLater(threadId, turnId, item, delayMs) {
 }
 
 function nativeReviewText(target) {
+  if (BEHAVIOR === "silent-turn") {
+    return "";
+  }
+  if (BEHAVIOR === "only-progress") {
+    // The text Codex itself puts in place of a review that its reviewer never delivered.
+    return "Reviewer failed to output a response.";
+  }
   if (target.type === "baseBranch") {
     return "Reviewed changes against " + target.branch + ".\\nNo material issues found.";
   }
@@ -194,6 +201,12 @@ function nativeReviewText(target) {
 
 function structuredReviewPayload(prompt) {
   if (prompt.includes("adversarial software review")) {
+    if (BEHAVIOR === "review-prose") {
+      return "Everything looks fine to me.";
+    }
+    if (BEHAVIOR === "review-without-verdict") {
+      return JSON.stringify({ summary: "Everything looks fine to me.", findings: [], next_steps: [] });
+    }
     if (BEHAVIOR === "adversarial-clean") {
       return JSON.stringify({
         verdict: "approve",
@@ -780,9 +793,11 @@ rl.on("line", (line) => {
               }
             ]
             : []),
-          {
-            completed: { type: "agentMessage", id: "msg_" + turnId, text: payload, phase: "final_answer" }
-          }
+          ...(BEHAVIOR === "silent-turn"
+            ? []
+            : BEHAVIOR === "only-progress"
+              ? [{ completed: { type: "agentMessage", id: "msg_" + turnId, text: "ALLOW: I will look at the files first.", phase: "commentary" } }]
+              : [{ completed: { type: "agentMessage", id: "msg_" + turnId, text: payload, phase: "final_answer" } }])
         ];
 
 	        if (BEHAVIOR === "interruptible-slow-task") {

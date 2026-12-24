@@ -369,6 +369,94 @@ test("review accepts the quoted raw argument style for built-in base-branch revi
   assert.match(result.stdout, /No material issues found/);
 });
 
+/** A repository with one committed file and one uncommitted change, and a fake Codex of the given behaviour. */
+function changedRepo(behavior) {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, behavior);
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "app.js"), "export const value = 1;\n");
+  run("git", ["add", "app.js"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+  fs.writeFileSync(path.join(repo, "app.js"), "export const value = 2;\n");
+  const env = buildEnv(binDir);
+  return { repo, env, companion: (...args) => run("node", [SCRIPT, ...args], { cwd: repo, env }) };
+}
+
+// Upstream #496, #611 and #679: a turn that ended without a verdict looked like a clean review.
+test("a review without a verdict is a failed review, never a clean one", () => {
+  const cases = [
+    ["review", "silent-turn", /ended the review without any review text/],
+    ["review", "only-progress", /without a result: "Reviewer failed to output a response\."/],
+    ["adversarial-review", "silent-turn", /did not return a final structured message/],
+    ["adversarial-review", "review-prose", /did not return a review verdict/],
+    ["adversarial-review", "review-without-verdict", /returned no valid review verdict: Missing string `verdict`/]
+  ];
+  for (const [command, behavior, reason] of cases) {
+    const label = `${command}, ${behavior}`;
+    const { companion } = changedRepo(behavior);
+    const json = companion(command, "--json");
+    assert.equal(json.status, 1, label);
+    const payload = JSON.parse(json.stdout);
+    assert.equal(payload.failureKind, "no-verdict", label);
+    assert.ok(payload.parseError, label);
+    assert.ok("result" in payload && "rawOutput" in payload, label);
+
+    const text = companion(command);
+    assert.equal(text.status, 1, label);
+    assert.match(text.stdout, /This is not a clean review: there is no verdict\./, label);
+
+    const [job] = JSON.parse(companion("status", "--all", "--json").stdout).recent ?? [];
+    const stored = JSON.parse(companion("result", job?.id ?? "", "--json").stdout);
+    assert.equal(stored.job.status, "failed", label);
+    assert.equal(stored.storedJob.failureKind, "no-verdict", label);
+    assert.match(stored.storedJob.errorMessage, reason, label);
+    assert.match(companion("result", job.id).stdout, /not a clean review|no verdict/i, label);
+  }
+});
+
+test("a review with a verdict has the same JSON keys, native or adversarial", () => {
+  const { companion } = changedRepo("review-ok");
+  const native = companion("review", "--json");
+  assert.equal(native.status, 0, native.stderr);
+  const payload = JSON.parse(native.stdout);
+  assert.match(payload.rawOutput, /Reviewed uncommitted changes/);
+  assert.deepEqual([payload.format, payload.result, payload.parseError, payload.failureKind], ["text", null, null, null]);
+  const adversarial = companion("adversarial-review", "--json");
+  assert.equal(adversarial.status, 0, adversarial.stderr);
+  const structured = JSON.parse(adversarial.stdout);
+  assert.deepEqual([structured.format, structured.result.verdict, structured.parseError, structured.failureKind], ["json", "needs-attention", null, null]);
+  assert.match(companion("result").stdout, /Missing empty-state guard/);
+});
+
+test("a task that ends without a final answer is a failed task", () => {
+  for (const [behavior, said] of [["silent-turn", ""], ["only-progress", "ALLOW: I will look at the files first."]]) {
+    const { companion } = changedRepo(behavior);
+    const json = companion("task", "--json", "check the parser");
+    assert.equal(json.status, 1, behavior);
+    const payload = JSON.parse(json.stdout);
+    assert.equal(payload.failureKind, "no-final-answer", behavior);
+    assert.equal(payload.rawOutput, said, "what Codex did say is kept");
+    const text = companion("task", "check the parser");
+    assert.equal(text.status, 1, behavior);
+    assert.match(text.stdout, /^Codex ended the task without a final answer\./, behavior);
+    assert.ok(text.stdout.includes(said), behavior);
+  }
+});
+
+test("the Stop gate does not take a progress note for its answer, and says why its review failed", () => {
+  for (const behavior of ["silent-turn", "only-progress"]) {
+    const { repo, env, companion } = changedRepo(behavior);
+    assert.equal(companion("setup", "--enable-review-gate", "--json").status, 0);
+    const stop = run("node", [STOP_HOOK], { cwd: repo, env, input: JSON.stringify({ cwd: repo, session_id: "sess-no-answer" }) });
+    assert.equal(stop.status, 0, stop.stderr);
+    const decision = JSON.parse(stop.stdout);
+    assert.equal(decision.decision, "block", behavior);
+    assert.match(decision.reason, /^The stop-time Codex review task failed: Codex ended the task without a final answer\./, behavior);
+    assert.doesNotMatch(decision.reason, /[{}]/, "a sentence, not the JSON result");
+  }
+});
+
 test("adversarial review renders structured findings over app-server turn/start", () => {
   const repo = makeTempDir();
   const binDir = makeTempDir();
