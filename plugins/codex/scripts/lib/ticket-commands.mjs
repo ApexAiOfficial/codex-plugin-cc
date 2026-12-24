@@ -1144,6 +1144,7 @@ function closeTicket(workspaceRoot, ticket, options) {
     }
     const purged = Boolean(ticket.worktree && !ticket.worktree.removedAt);
     if (purged) {
+      assertNoOpenCancel(workspaceRoot, ticket);
       removeTicketWorktree({ repoRoot: workspaceRoot, worktree: ticket.worktree, ticketId: ticket.id, worktreesRoot });
       updateTicket(workspaceRoot, ticket.id, (record) => {
         record.worktree.removedAt = nowIso();

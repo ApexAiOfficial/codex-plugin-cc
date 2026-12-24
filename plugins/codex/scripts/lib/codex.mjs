@@ -1115,6 +1115,9 @@ export async function getCodexAuthStatus(cwd, options = {}) {
 const TURN_OVER = /expected active turn id|thread not (?:found|loaded)/i;
 const TURN_NOT_ACTIVE = /no active turn/i;
 const BROKER_GONE_CODES = new Set(["ENOENT", "ECONNREFUSED"]);
+// How a broker of an older version answers a question it does not know: it passes it on to Codex, which
+// refuses it ("Invalid request: unknown variant", or "method not found").
+const UNKNOWN_METHOD_CODES = new Set([-32600, -32601]);
 const END_TURN_POLL_MS = 200;
 // Codex answers turn/start before the turn is active, and refuses to interrupt it in between. So
 // "not active" is proof only once it has held this long.
@@ -1162,21 +1165,29 @@ async function endTurn(client, { threadId, turnId }, deadline) {
 }
 
 /**
- * End the turns of the subagents under `threadId`: interrupting a turn does not end those it started.
+ * End the turns of the subagents under a turn: interrupting it does not end those it started. Subagents
+ * of another turn on the same thread belong to another job (one that resumed it) and are left alone.
  * Returns why one of them may still run, or null once none does. A subagent that is there but has no
  * turn yet is waited for, a moment only.
  */
-async function endSubagentTurns(client, threadId, deadline) {
+async function endSubagentTurns(client, { threadId, turnId }, deadline) {
   const over = new Set();
   const turnsExpectedUntil = Date.now() + SUBAGENT_TURN_WAIT_MS;
   let detail = "no answer about its subagents";
   while (Date.now() < deadline) {
     let turns;
     try {
-      ({ turns } = await client.request("broker/subagentTurns", { threadId }, { timeoutMs: Math.max(1, deadline - Date.now()) }));
+      ({ turns } = await client.request("broker/subagentTurns", { threadId, turnId }, { timeoutMs: Math.max(1, deadline - Date.now()) }));
     } catch (error) {
-      // A broker started by an older version does not know the question, and keeps no such list.
-      return error?.rpcCode ? null : error instanceof Error ? error.message : String(error);
+      if (UNKNOWN_METHOD_CODES.has(error?.rpcCode)) {
+        return null; // A broker of an older version keeps no such list.
+      }
+      detail = error instanceof Error ? error.message : String(error);
+      if (error?.rpcCode !== BROKER_BUSY_RPC_CODE) {
+        return detail;
+      }
+      await sleep(END_TURN_POLL_MS);
+      continue;
     }
     const open = (turns ?? []).filter((turn) => !over.has(`${turn.threadId} ${turn.turnId}`));
     if (open.length === 0) {
@@ -1218,7 +1229,7 @@ export async function endSharedTurn(cwd, { threadId = null, turnId = null }, { t
     if (!own.ended) {
       return outcome(false, false, own.detail);
     }
-    const open = await endSubagentTurns(client, threadId, deadline);
+    const open = await endSubagentTurns(client, { threadId, turnId }, deadline);
     return open ? outcome(false, own.interrupted, open) : outcome(true, own.interrupted, own.detail);
   } catch (error) {
     // A broker that is gone took its app-server, and so the turn, with it.

@@ -373,8 +373,8 @@ export function jobLeftovers(job) {
     server: serverIdentity === "same" || serverIdentity === "unknown" ? server : null,
     serverVerified: serverIdentity === "same",
     processes: (job.cancelProblem?.processes ?? []).filter(({ pid, marker }) => mayStillRun(pid, marker)),
-    // A stop on Windows left something behind that could not be named.
-    unlisted: Boolean(job.cancelProblem?.unlisted)
+    // What some of its processes had started could not be listed before they were gone.
+    unlisted: (job.cancelProblem?.unlisted ?? []).length > 0
   };
 }
 

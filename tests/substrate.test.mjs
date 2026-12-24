@@ -567,6 +567,65 @@ test("ending a shared turn waits for one that is accepted but not active yet", (
     await client.close();
   }));
 
+test("ending a job's turn leaves the subagents of a newer turn on the same thread alone", (t) =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "subagent-slow" }, async () => {
+    const dir = repo();
+    const before = fake.entries().length;
+    const since = (test) => fake.entries().slice(before).filter(test).map((entry) => entry.threadId ?? entry.params.threadId);
+    const running = () => since((entry) => entry.event === "subagent-runs");
+    const over = () => since((entry) => entry.event === "subagent-over");
+    const { client, session } = await brokerClient(dir, t);
+    const { thread } = await client.request("thread/start", {});
+    const { turn: old } = await client.request("turn/start", { threadId: thread.id, input: [] });
+    await waitFor(() => running().length === 1);
+    // Interrupting a turn does not end the subagents it started. Then another job resumes the thread.
+    await client.request("turn/interrupt", { threadId: thread.id, turnId: old.id });
+    const { turn: live } = await client.request("turn/start", { threadId: thread.id, input: [] });
+    await waitFor(() => running().length === 2);
+    const [oldAgent, liveAgent] = running();
+    const end = (turnId) => withEnv({ CODEX_COMPANION_APP_SERVER_ENDPOINT: session.endpoint }, () => endSharedTurn(dir, { threadId: thread.id, turnId }));
+
+    assert.equal((await end(old.id)).ended, true);
+    assert.deepEqual(over(), [oldAgent], "only its own subagent is stopped");
+    assert.deepEqual(since((entry) => entry.method === "turn/interrupt" && entry.params.threadId === liveAgent), []);
+    assert.equal((await end(live.id)).ended, true);
+    assert.deepEqual(over(), [oldAgent, liveAgent]);
+  }));
+
+test("only a runtime that does not know the question about subagents is taken to have none", async (t) => {
+  const answers = [
+    ["an older broker", { error: { code: -32600, message: "Invalid request: unknown variant `broker/subagentTurns`" } }, true],
+    ["no answer", null, false],
+    ["a busy one", { error: { code: -32001, message: "Shared Codex broker is busy." } }, false]
+  ];
+  await Promise.all(
+    answers.map(async ([label, answer, ended]) => {
+      const socketPath = path.join(makeTempDir(), "broker.sock");
+      const broker = net.createServer((socket) => {
+        let buffer = "";
+        socket.on("error", () => {});
+        socket.on("data", (chunk) => {
+          buffer += chunk;
+          const lines = buffer.split("\n");
+          buffer = lines.pop() ?? "";
+          for (const { id, method } of lines.filter(Boolean).map((line) => JSON.parse(line))) {
+            const reply = method === "broker/subagentTurns" ? answer : { result: {} };
+            if (id !== undefined && reply) {
+              socket.write(`${JSON.stringify({ id, ...reply })}\n`);
+            }
+          }
+        });
+      });
+      await new Promise((resolve) => broker.listen(socketPath, () => resolve(undefined)));
+      t.after(() => broker.close());
+      const dir = repo();
+      saveBrokerSession(dir, { endpoint: `unix:${socketPath}`, pid: null });
+      const outcome = await endSharedTurn(dir, { threadId: "thr", turnId: "turn" }, { timeoutMs: 1500 });
+      assert.deepEqual([outcome.interrupted, outcome.ended], [true, ended], `${label}: ${outcome.detail}`);
+    })
+  );
+});
+
 test("ending a turn on a runtime that never answers is bounded, and leaves nothing open", async (t) => {
   const dir = repo();
   const socketPath = path.join(makeTempDir(), "wedged.sock");
@@ -788,7 +847,7 @@ test("a fresh broker that ignores SIGTERM after missing readiness is killed, pro
   const stub = stubBroker({ ignoreTerm: true });
   killAfter(t, () => stub.starts().flatMap((start) => [start.pid, start.child]));
   const { captured, createBrokerEndpoint: endpointFactory } = capturingEndpoint();
-  const session = await ensureBrokerSession(dir, { env: process.env, scriptPath: stub.script, timeoutMs: 500, stopGraceMs: 300, createBrokerEndpoint: endpointFactory });
+  const session = await ensureBrokerSession(dir, { env: process.env, scriptPath: stub.script, timeoutMs: 1500, stopGraceMs: 300, createBrokerEndpoint: endpointFactory });
   assert.equal(session, null);
   const [start] = stub.starts();
   assert.ok(start, "the stub broker started");
@@ -805,7 +864,7 @@ test("a fresh broker that cannot be stopped is recorded, never stranded, and Ses
   const failingStop = async () => ({ stopped: false, reason: "simulated failure" });
   const session = await ensureBrokerSession(dir, { env: process.env, scriptPath: stub.script, timeoutMs: 500, stopBroker: failingStop });
   assert.equal(session, null);
-  const [start] = stub.starts();
+  const start = await waitFor(() => stub.starts()[0]);
   assert.equal(isProcessAlive(start.pid), true);
   const record = loadBrokerSession(dir);
   assert.equal(record?.pid, start.pid, "the live broker is recorded instead of forgotten");

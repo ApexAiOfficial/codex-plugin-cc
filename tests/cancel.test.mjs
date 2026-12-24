@@ -10,8 +10,8 @@ import { initGitRepo, makeTempDir } from "./helpers.mjs";
 import { installSubstrateFake } from "./substrate-fake.mjs";
 import { loadBrokerSession, sendBrokerShutdown } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
 import { getProcessStartMarker, mayStillRun } from "../plugins/codex/scripts/lib/process.mjs";
-import { listJobs, resolveStateDir, resolveTicketFile } from "../plugins/codex/scripts/lib/state.mjs";
-import { reconcileActiveJobs, writeQueuedJob } from "../plugins/codex/scripts/lib/tracked-jobs.mjs";
+import { listJobs, resolveStateDir, resolveTicketFile, upsertJob, writeJobFile } from "../plugins/codex/scripts/lib/state.mjs";
+import { finishedJobFields, reconcileActiveJobs, writeQueuedJob } from "../plugins/codex/scripts/lib/tracked-jobs.mjs";
 
 const SCRIPTS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "plugins", "codex", "scripts");
 const SCRIPT = path.join(SCRIPTS, "codex-companion.mjs");
@@ -378,9 +378,12 @@ test("a Codex process that cannot be verified is never recorded as ended, with o
     assert.match(refused.stdout, /Not cancelled yet/);
     process.kill(appServer.pid, "SIGKILL");
     await waitFor(() => !isRunning(appServer.pid));
+    // Nothing could look under it while it ran, so what it had started is not known: no "cancelled".
     const repeated = await companion(["cancel", "task-doubt"], { cwd: dir });
-    assert.match(repeated.stdout, /Cancelled task-doubt\./);
-    assert.equal(readJob(dir, "task-doubt").status, "cancelled");
+    assert.equal(repeated.status, 1);
+    assert.match(repeated.stdout, /Not cancelled: task-doubt[\s\S]*the job is closed as failed/);
+    const closed = readJob(dir, "task-doubt");
+    assert.deepEqual([closed.status, closed.failureKind, closed.cancelProblem], ["failed", "cancel-unconfirmed", null]);
   }
 });
 
@@ -419,8 +422,11 @@ test("cancel also stops what a foreground command's private app-server leaves be
   assert.equal(isRunning(child), false, "its MCP server or running command is gone too");
 });
 
-/** cancelJob as on Windows, for real processes: `table` rows are [pid, parent pid], null when PowerShell cannot list them. */
-async function cancelOnWindows(dir, id, table) {
+/**
+ * cancelJob as on Windows, for real processes: `table` rows are [pid, parent pid], null when PowerShell
+ * cannot list them; it gives no answer about the process `unanswered`.
+ */
+async function cancelOnWindows(dir, id, table, unanswered = null) {
   const { cancelJob } = await import("../plugins/codex/scripts/lib/job-cancel.mjs");
   const created = Date.now() - 60000;
   return cancelJob(dir, dir, id, {
@@ -433,6 +439,9 @@ async function cancelOnWindows(dir, id, table) {
         if (command.includes("taskkill")) {
           process.kill(Number(args.at(-1)), "SIGKILL");
           return answer;
+        }
+        if (unanswered && args.at(-1).includes(`ProcessId=${unanswered}"`)) {
+          return { ...answer, status: 1 };
         }
         if (args.at(-1).includes("-Filter")) {
           return { ...answer, stdout: `${created}\r\nnode` };
@@ -466,13 +475,21 @@ test("on Windows too, what a private app-server started is stopped, or the cance
   assert.equal(refused.confirmed, false);
   assert.match(refused.detail, /did not say which/);
   assert.equal(isRunning(unlisted.child.pid), true);
-  assert.equal(readJob(unlisted.dir, "task-unlisted").cancelProblem.unlisted, true);
+  assert.deepEqual(readJob(unlisted.dir, "task-unlisted").cancelProblem.unlisted, [unlisted.appServer.pid]);
   // Nothing more can be checked, so the second answer is the last: failed, never "cancelled".
   const second = await cancelOnWindows(unlisted.dir, "task-unlisted", null);
   assert.equal(second.confirmed, false);
   const closed = readJob(unlisted.dir, "task-unlisted");
   assert.deepEqual([closed.status, closed.failureKind, closed.cancelProblem], ["failed", "cancel-unconfirmed", null]);
   assert.match(closed.errorMessage, /could not be confirmed/);
+
+  // The list itself can be read, but not whether the app-server is the recorded one.
+  const unsure = await seed("task-unsure");
+  const rows = [[unsure.worker.pid, 1], [unsure.appServer.pid, unsure.worker.pid], [unsure.child.pid, unsure.appServer.pid]];
+  const unproven = await cancelOnWindows(unsure.dir, "task-unsure", rows, unsure.appServer.pid);
+  assert.equal(unproven.confirmed, false);
+  assert.equal(isRunning(unsure.child.pid), true);
+  assert.equal(readJob(unsure.dir, "task-unsure").status, "failed");
 });
 
 test("a ticket's cancel can be repeated by its name, and nothing builds on the turn until it is over", unixOnly, async (t) => {
@@ -497,10 +514,40 @@ test("a ticket's cancel can be repeated by its name, and nothing builds on the t
   const followup = await companion(["followup", "T1", "go on"], { cwd: dir });
   assert.notEqual(followup.status, 0);
   assert.match(followup.stderr, /The last turn of T1 may still be running/);
+  // Closing the ticket first is no way around it: its worktree stays while the turn may write there.
+  const record = JSON.parse(fs.readFileSync(file, "utf8"));
+  fs.writeFileSync(file, JSON.stringify({ ...record, state: "abandoned", isolation: "worktree", worktree: { path: path.join(dir, "wt"), branch: "codex/T1" } }), "utf8");
+  const purge = await companion(["close", "T1", "--purge"], { cwd: dir });
+  assert.notEqual(purge.status, 0);
+  assert.match(purge.stderr, /The last turn of T1 may still be running/);
+  fs.writeFileSync(file, JSON.stringify(record), "utf8");
+
   process.kill(appServer.pid, "SIGKILL");
   await waitFor(() => !isRunning(appServer.pid));
-  assert.equal((await companion(["cancel", "T1"], { cwd: dir })).status, 0);
-  assert.equal(readJob(dir, "ticket-j1").status, "cancelled");
+  assert.match((await companion(["cancel", "T1"], { cwd: dir })).stdout, /the job is closed as failed/);
+  assert.equal(readJob(dir, "ticket-j1").cancelProblem, null);
+});
+
+test("a worker that ends by itself during a cancel is not taken as proof for what it had started", unixOnly, async (t) => {
+  for (const denied of [false, true]) {
+    const dir = repo();
+    const worker = await startProcess(t, `${WITH_CHILD} setInterval(() => {}, 1000);`);
+    const child = Number(worker.first);
+    t.after(() => isRunning(child) && process.kill(child, "SIGKILL"));
+    seedJobs(dir, { id: "task-own-end", control: true, pid: worker.pid, pidMarker: worker.marker });
+    const cancel = cancelWithDenied(dir, "task-own-end", ...(denied ? [child] : []));
+    await waitFor(() => readJob(dir, "task-own-end").cancelRequestedAt);
+    // What a worker does that took the interrupt: it records its end, and exits.
+    const ended = { ...readJob(dir, "task-own-end"), ...finishedJobFields("cancelled") };
+    writeJobFile(dir, ended.id, ended);
+    upsertJob(dir, ended);
+    process.kill(worker.pid, "SIGKILL");
+    const outcome = await cancel;
+    assert.equal(outcome.confirmed, !denied, outcome.detail);
+    assert.equal(isRunning(child), denied);
+    const job = readJob(dir, "task-own-end");
+    assert.deepEqual([job.status, job.cancelProblem?.reason], denied ? ["failed", "children-running"] : ["cancelled", undefined]);
+  }
 });
 
 test("identity checks do not hold the state lock that finishing workers wait for", unixOnly, async (t) => {

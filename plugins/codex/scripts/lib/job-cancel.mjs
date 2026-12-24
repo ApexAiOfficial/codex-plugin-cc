@@ -3,7 +3,6 @@ import { sendControlMessage, waitForControlAck } from "./control-channel.mjs";
 import { readStoredJob } from "./job-control.mjs";
 import {
   isProcessAlive,
-  isSameProcess,
   listDescendantProcesses,
   mayStillRun,
   probeProcessIdentity,
@@ -52,10 +51,10 @@ function updateOpen(workspaceRoot, jobId, change) {
   });
 }
 
-/** A job that recorded its end as cancelled while a turn it started may still run: failed, with the cancel open. */
-function reopen(workspaceRoot, jobId, detail) {
+/** A job that recorded its end as cancelled while something it started may still run: failed, with the cancel open. */
+function reopen(workspaceRoot, jobId, { reason, detail, processes = [], unlisted = [] }) {
   return withStateLock(workspaceRoot, () => {
-    const cancelProblem = { reason: "turn-unconfirmed", detail, at: nowIso(), processes: [], unlisted: false };
+    const cancelProblem = { reason, detail, at: nowIso(), processes, unlisted };
     const errorMessage = `Its command has ended, but the cancel is not confirmed: ${detail}. /codex:cancel ${jobId} checks again.`;
     return save(workspaceRoot, { ...readJob(workspaceRoot, jobId), status: "failed", phase: "failed", failureKind: "cancel-unconfirmed", errorMessage, cancelling: null, cancelProblem });
   });
@@ -99,25 +98,50 @@ const pidList = (processes) => processes.map(({ pid }) => pid).join(", ");
  * The processes under the job's own ones, listed while they can still be found (once a parent is gone,
  * its children belong to init), and those an earlier cancel could not prove gone. Under a foreground
  * worker only its private app-server counts: the shared broker can be another child of that worker.
- * `unread` names the parents whose children could not be listed.
+ * `unlisted` holds the pids of the parents whose children are not known: the system did not list them,
+ * or the parent could not be verified, and no later look made up for it. `parents` are those still there.
+ * The list goes on record at once: a cancel that is cut short must leave it behind.
  */
-function listJobProcesses(job, options) {
-  const unread = new Set();
-  const parents = [
+function listJobProcesses(workspaceRoot, job, options) {
+  const known = new Map((job.cancelProblem?.processes ?? []).map((entry) => [`${entry.pid} ${entry.marker}`, entry]));
+  const unlisted = new Set(job.cancelProblem?.unlisted ?? []);
+  const parents = [];
+  for (const { pid, marker, commandHint } of [
     { pid: job.appServerPid, marker: job.appServerMarker ?? null },
     ...(job.control ? [{ pid: job.pid, marker: job.pidMarker ?? null, commandHint: job.pidCommandHint ?? null }] : [])
-  ];
-  const listed = parents
-    .filter(({ pid, marker, commandHint }) => Number.isInteger(pid) && isSameProcess(pid, marker, { ...options, commandHint }))
-    .flatMap(({ pid }) => {
-      const children = listDescendantProcesses(pid, options);
-      if (!children) {
-        unread.add(pid);
-      }
-      return children ?? [];
-    });
-  const known = new Map([...(job.cancelProblem?.processes ?? []), ...listed].map((entry) => [`${entry.pid} ${entry.marker}`, entry]));
-  return { processes: [...known.values()], unread };
+  ]) {
+    const identity = probeProcessIdentity(pid, marker, { ...options, commandHint });
+    if (identity !== "same" && identity !== "unknown") {
+      continue;
+    }
+    parents.push(pid);
+    const children = identity === "same" ? listDescendantProcesses(pid, options) : null;
+    if (children) {
+      unlisted.delete(pid);
+      children.forEach((entry) => known.set(`${entry.pid} ${entry.marker}`, entry));
+    } else {
+      unlisted.add(pid);
+    }
+  }
+  const processes = [...known.values()];
+  if (processes.length > 0 || unlisted.size > 0) {
+    updateOpen(workspaceRoot, job.id, () => ({
+      cancelProblem: { reason: "interrupted", detail: "the cancel ended before it could check that the work is over", at: nowIso(), processes, unlisted: [...unlisted] }
+    }));
+  }
+  return { processes, unlisted, parents };
+}
+
+/** Stop the listed processes that are still there. `problem` says why some of them may go on, or is null. */
+async function stopListed({ processes, unlisted }, options) {
+  const { left, terminated } = await stopListedProcesses(processes, options);
+  const problem =
+    left.length > 0
+      ? { reason: "children-running", pid: left[0].pid, detail: `processes it started may still be running (pid ${pidList(left)})` }
+      : unlisted.size > 0
+        ? { reason: "unlisted", pid: null, detail: "processes it started may still be running, and the system did not say which" }
+        : null;
+  return { terminated, problem: problem && { ...problem, processes: left, unlisted: [...unlisted] } };
 }
 
 /**
@@ -128,30 +152,28 @@ function listJobProcesses(job, options) {
  */
 async function stopJobWork(cwd, workspaceRoot, jobId, { turnTimeoutMs = SHARED_TURN_MS, ...options } = {}) {
   const job = readJob(workspaceRoot, jobId);
-  const { processes, unread } = listJobProcesses(job, options);
-  let unlisted = Boolean(job.cancelProblem?.unlisted);
-  if (processes.length > 0) {
-    // On record before anything is stopped: a cancel that is cut short must leave the list behind.
-    updateOpen(workspaceRoot, jobId, () => ({
-      cancelProblem: { reason: "interrupted", detail: "the cancel ended before it could check that the work is over", at: nowIso(), processes, unlisted }
-    }));
-  }
+  const { processes, unlisted, parents } = listJobProcesses(workspaceRoot, job, options);
   const notEnded = (reason, pid, detail) => ({
     ended: false,
     reason,
     pid,
     detail,
     processes: processes.filter((entry) => mayStillRun(entry.pid, entry.marker, options)),
-    unlisted
+    unlisted: [...unlisted]
   });
+  const add = (entries) => {
+    const known = new Set(processes.map(({ pid, marker }) => `${pid} ${marker}`));
+    processes.push(...entries.filter(({ pid, marker }) => !known.has(`${pid} ${marker}`)));
+  };
   /** Take over what a stop left behind; true when the stop itself failed. */
-  const failed = (outcome) => {
+  const failed = (pid, outcome) => {
     if (outcome.reason !== "children-running") {
       return !outcome.stopped;
     }
-    const known = new Set(processes.map(({ pid, marker }) => `${pid} ${marker}`));
-    processes.push(...(outcome.processes ?? []).filter(({ pid, marker }) => !known.has(`${pid} ${marker}`)));
-    unlisted ||= !outcome.processes;
+    add(outcome.processes ?? []);
+    if (!outcome.processes) {
+      unlisted.add(pid);
+    }
     return false;
   };
 
@@ -162,27 +184,30 @@ async function stopJobWork(cwd, workspaceRoot, jobId, { turnTimeoutMs = SHARED_T
   });
   if (worker.wholeTree) {
     // Its app-server is part of that tree.
-    unread.clear();
+    parents.forEach((pid) => unlisted.delete(pid));
   }
-  if (failed(worker)) {
+  if (failed(job.pid, worker)) {
     return notEnded(worker.reason, job.pid, describeProblem("its process", job.pid, worker));
   }
   // Read again: the worker may have recorded its app-server or its turn just before it ended.
   const last = readJob(workspaceRoot, jobId);
+  if (!last.control && last.appServerPid && last.appServerPid !== job.appServerPid) {
+    const late = listJobProcesses(workspaceRoot, last, options);
+    add(late.processes);
+    if (late.unlisted.has(last.appServerPid) || !late.parents.includes(last.appServerPid)) {
+      unlisted.add(last.appServerPid);
+    }
+  }
   const server = await stopRecordedProcessTree(last.appServerPid, last.appServerMarker ?? null, { waitFirstMs: APP_SERVER_EXIT_MS, ...options });
   if (server.wholeTree) {
-    unread.delete(last.appServerPid);
+    unlisted.delete(last.appServerPid);
   }
-  if (failed(server)) {
+  if (failed(last.appServerPid, server)) {
     return notEnded(server.reason, last.appServerPid, describeProblem("the Codex process it started", last.appServerPid, server));
   }
-  const { left, terminated } = await stopListedProcesses(processes, options);
-  if (left.length > 0) {
-    return notEnded("children-running", left[0].pid, `processes it started may still be running (pid ${pidList(left)})`);
-  }
-  unlisted ||= unread.size > 0;
-  if (unlisted) {
-    return notEnded("unlisted", null, "processes it started may still be running, and the system did not say which");
+  const { problem, terminated } = await stopListed({ processes, unlisted }, options);
+  if (problem) {
+    return { ended: false, ...problem };
   }
   const outcome = { ended: true, forced: Boolean(worker.method || server.method || terminated), pidReused: worker.reason === "pid-reused" };
   if (last.control || last.appServerPid) {
@@ -232,7 +257,10 @@ export async function cancelJob(cwd, workspaceRoot, jobId, { gracefulMs = GRACEF
     return report(job, { alreadyFinished: true });
   }
 
+  const ownRuntime = Boolean(job.control || job.appServerPid);
   let interrupt = { attempted: false, interrupted: false, ended: false, detail: null };
+  // Before the interrupt: once a worker has ended by itself, what it left behind can't be found any more.
+  const listed = lost || !ownRuntime ? null : listJobProcesses(workspaceRoot, job, stop);
   if (!lost) {
     const answering = workerMayRun(job);
     if (job.control && answering) {
@@ -254,16 +282,23 @@ export async function cancelJob(cwd, workspaceRoot, jobId, { gracefulMs = GRACEF
   const result = { attempted: interrupt.attempted, interrupted: interrupt.interrupted, detail: interrupt.detail };
   const ownEnd = readJob(workspaceRoot, jobId);
   if (!isOpen(ownEnd)) {
-    const shared = !job.control && !job.appServerPid && interrupt.attempted;
-    if (!shared || interrupt.ended || ownEnd.status !== "cancelled") {
+    if (ownEnd.status !== "cancelled") {
       return report(ownEnd, result);
     }
-    // Its command has recorded the end, but not every turn it started was seen to end.
-    const turns = await endSharedTurn(cwd, job, { timeoutMs: SHARED_TURN_MS });
-    if (turns.ended) {
-      return report(ownEnd, { ...result, interrupted: result.interrupted || turns.interrupted });
+    // Its command has recorded the end. What it started is checked all the same.
+    let problem = null;
+    if (listed) {
+      ({ problem } = await stopListed(listed, stop));
+    } else if (interrupt.attempted && !interrupt.ended) {
+      const turns = await endSharedTurn(cwd, job, { timeoutMs: SHARED_TURN_MS });
+      result.interrupted ||= turns.interrupted;
+      problem = turns.ended ? null : { reason: "turn-unconfirmed", pid: null, detail: turns.detail };
     }
-    return report(reopen(workspaceRoot, jobId, turns.detail), { ...result, confirmed: false, reason: "turn-unconfirmed", pid: null, detail: turns.detail });
+    if (!problem) {
+      return report(ownEnd, result);
+    }
+    const { reason, pid, detail } = problem;
+    return report(reopen(workspaceRoot, jobId, problem), { ...result, confirmed: false, reason, pid, detail });
   }
   const hadOpenCancel = Boolean(job.cancelRequestedAt);
   const stopped = await stopJobWork(cwd, workspaceRoot, jobId, {
@@ -283,7 +318,7 @@ export async function cancelJob(cwd, workspaceRoot, jobId, { gracefulMs = GRACEF
   }
 
   const { reason, detail, pid, processes, unlisted } = stopped;
-  if (reason === "unlisted" && job.cancelProblem?.reason === "unlisted") {
+  if (reason === "unlisted" && job.cancelProblem?.unlisted?.length > 0) {
     // Asked twice, and everything that could be checked is gone. There is nothing left to repeat, so the
     // request is closed, as failed: "cancelled" would claim more than is known.
     const closed = `The cancel could not be confirmed: ${detail}. Everything that can be checked from here is gone.`;

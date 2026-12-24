@@ -117,8 +117,11 @@ async function main() {
   const endedTurns = new Map();
   // Subagent threads whose first turn has not been announced yet.
   const subagentsBeforeTurn = new Set();
-  // Parent of each subagent thread seen here, so a cancel can ask for the turns under its own thread.
+  // The parent thread of each subagent thread seen here, and the parent's turn that started it; then
+  // the same for each turn of a subagent. A cancel asks for the turns under its own turn only: another
+  // job can have resumed the thread, and its subagents are not to be touched.
   const parentThreads = new Map();
+  const parentTurns = new Map();
   // Sockets with a request awaiting the app-server's answer.
   const requestsInFlight = new Set();
 
@@ -137,7 +140,19 @@ async function main() {
     threadOwners.get(threadId).add(socket);
   }
 
+  const turnKey = (threadId, turnId) => `${threadId} ${turnId}`;
+
+  /** Remember under which turn of its parent a subagent's turn started: for its first, the one that started the thread. */
+  function noteParentTurn(threadId, turnId, first) {
+    const born = parentThreads.get(threadId);
+    if (born && turnId && !parentTurns.has(turnKey(threadId, turnId))) {
+      const latest = activeTurns.get(born.threadId)?.turnId ?? endedTurns.get(born.threadId) ?? null;
+      parentTurns.set(turnKey(threadId, turnId), first ? born : { threadId: born.threadId, turnId: latest });
+    }
+  }
+
   function noteTurnStarted(threadId, turnId, running) {
+    noteParentTurn(threadId, turnId, subagentsBeforeTurn.has(threadId));
     subagentsBeforeTurn.delete(threadId);
     if (threadId && turnId && endedTurns.get(threadId) !== turnId) {
       const known = activeTurns.get(threadId);
@@ -177,23 +192,26 @@ async function main() {
   }
 
   /**
-   * The turns of the subagents under a thread that are not known to have ended, `turnId` null for one
-   * that has not started its first. Whether they still run is for Codex to say.
+   * The turns of the subagents under a turn (under any turn of the thread without `rootTurnId`) that are
+   * not known to have ended, `turnId` null for one that has not started its first. Whether they still run
+   * is for Codex to say.
    */
-  function openSubagentTurns(rootThreadId) {
-    const isUnderRoot = (threadId) => {
+  function openSubagentTurns(rootThreadId, rootTurnId) {
+    const parentOf = (threadId, turnId) => parentTurns.get(turnKey(threadId, turnId)) ?? parentThreads.get(threadId);
+    const isUnderRoot = (threadId, turnId) => {
       const seen = new Set();
-      for (let parent = parentThreads.get(threadId); parent && !seen.has(parent); parent = parentThreads.get(parent)) {
-        if (parent === rootThreadId) {
-          return true;
+      for (let parent = parentOf(threadId, turnId); parent && !seen.has(parent); parent = parentOf(parent.threadId, parent.turnId)) {
+        if (parent.threadId === rootThreadId) {
+          return !rootTurnId || !parent.turnId || parent.turnId === rootTurnId;
         }
         seen.add(parent);
       }
       return false;
     };
     return [...parentThreads.keys()]
-      .filter((threadId) => (activeTurns.has(threadId) || subagentsBeforeTurn.has(threadId)) && isUnderRoot(threadId))
-      .map((threadId) => ({ threadId, turnId: activeTurns.get(threadId)?.turnId ?? null }));
+      .filter((threadId) => activeTurns.has(threadId) || subagentsBeforeTurn.has(threadId))
+      .map((threadId) => ({ threadId, turnId: activeTurns.get(threadId)?.turnId ?? null }))
+      .filter(({ threadId, turnId }) => isUnderRoot(threadId, turnId));
   }
 
   function unsubscribeWhenUnowned(threadId) {
@@ -287,8 +305,11 @@ async function main() {
       // A subagent belongs to its parent's owners only, never to whichever client happens to be
       // streaming when it starts; a top-level thread belongs to the socket receiving the stream.
       const owners = parentThreadId ? [...(threadOwners.get(parentThreadId) ?? [])] : target ? [target] : [];
-      if (parentThreadId) {
-        parentThreads.set(threadId, parentThreadId);
+      if (parentThreadId && !parentThreads.has(threadId)) {
+        const parentTurnId = activeTurns.get(parentThreadId)?.turnId ?? endedTurns.get(parentThreadId) ?? null;
+        parentThreads.set(threadId, { threadId: parentThreadId, turnId: parentTurnId });
+        // Its first turn can be announced before the thread itself is.
+        noteParentTurn(threadId, activeTurns.get(threadId)?.turnId, true);
       }
       if (parentThreadId && !activeTurns.has(threadId) && !endedTurns.has(threadId)) {
         subagentsBeforeTurn.add(threadId);
@@ -426,7 +447,7 @@ async function main() {
 
         if (message.method === "broker/subagentTurns") {
           // Answered from what the broker has seen, so also while another client's turn is running.
-          send(socket, { id: message.id, result: { turns: openSubagentTurns(message.params?.threadId) } });
+          send(socket, { id: message.id, result: { turns: openSubagentTurns(message.params?.threadId, message.params?.turnId) } });
           continue;
         }
 

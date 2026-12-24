@@ -110,6 +110,9 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       const record = threads.get(p.threadId);
       if (!record) return send({ id: message.id, error: { code: -32600, message: "thread not found: " + p.threadId } });
       if (record.status !== "active") return send({ id: message.id, error: { code: -32600, message: "no active turn to interrupt" } });
+      if (record.turnId && p.turnId !== record.turnId) {
+        return send({ id: message.id, error: { code: -32600, message: "expected active turn id " + p.turnId + " but found " + record.turnId } });
+      }
       if (MODE === "interrupt-fails") return send({ id: message.id, error: { code: -32603, message: "internal error" } });
       if (record.child && MODE === "subagent-refuses" && !fs.existsSync(LOG + ".allow")) {
         return send({ id: message.id, error: { code: -32603, message: "subagent will not stop" } });
@@ -141,6 +144,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       const threadId = p.threadId;
       const turnId = "turn_" + nextTurn++;
       const record = threads.get(threadId) || { status: "idle", turns: [] };
+      record.turnId = turnId;
       threads.set(threadId, record);
       if (MODE === "late-activation") {
         // The turn is answered first and runs a moment later; until then it cannot be interrupted.
