@@ -10,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { initGitRepo, makeTempDir } from "./helpers.mjs";
 import { installSubstrateFake } from "./substrate-fake.mjs";
 import { CodexAppServerClient } from "../plugins/codex/scripts/lib/app-server.mjs";
-import { createBrokerEndpoint } from "../plugins/codex/scripts/lib/broker-endpoint.mjs";
+import { createBrokerEndpoint, parseBrokerEndpoint } from "../plugins/codex/scripts/lib/broker-endpoint.mjs";
 import {
   clearBrokerUses,
   ensureBrokerSession,
@@ -166,6 +166,12 @@ test("every turn sends an explicit sandbox policy, so privilege never carries ov
 
 // ------------------------------------------------------------------------------------------
 // Broker lifecycle (#706/#707, #453, #762/#768)
+
+/** What the app-server that runs this thread was asked. The log is shared: a broker of an earlier test may still be closing. */
+function runtimeEntries(threadId) {
+  const pid = Number(threadId.split("_")[1]);
+  return fake.entries().filter((entry) => entry.pid === pid);
+}
 
 async function brokerClient(dir, t) {
   const session = await ensureBrokerSession(dir, { env: process.env });
@@ -498,12 +504,11 @@ test("a thread resumed for a client that left before the answer is still release
 // kept working, and possibly writing, for a command that no longer existed.
 test("the turn of a client that disconnects is interrupted before its thread is released", (t) =>
   withEnv({ FAKE_SUBSTRATE_MODE: "hang-turn" }, async () => {
-    const before = fake.entries().length;
     const { client } = await brokerClient(repo(), t);
     const { thread } = await client.request("thread/start", {});
     const { turn } = await client.request("turn/start", { threadId: thread.id, input: [] });
     await client.close();
-    const calls = () => fake.entries().slice(before).filter((entry) => ["turn/interrupt", "thread/unsubscribe"].includes(entry.method));
+    const calls = () => runtimeEntries(thread.id).filter((entry) => ["turn/interrupt", "thread/unsubscribe"].includes(entry.method));
     await waitFor(() => calls().some((entry) => entry.method === "thread/unsubscribe"), { timeoutMs: 5000 });
     assert.deepEqual(
       calls().map((entry) => [entry.method, entry.params]),
@@ -517,8 +522,7 @@ test("the turn of a client that disconnects is interrupted before its thread is 
 // The broker is shared by every command of the workspace: a client that leaves must end nothing but its own turn.
 test("with two clients on one broker, only the turn of the one that leaves is interrupted", (t) =>
   withEnv({ FAKE_SUBSTRATE_MODE: "hang-turn" }, async () => {
-    const before = fake.entries().length;
-    const calls = (method) => fake.entries().slice(before).filter((entry) => entry.method === method).map((entry) => entry.params);
+    const calls = (method) => runtimeEntries(thread.id).filter((entry) => entry.method === method).map((entry) => entry.params);
     const { session, client: idle } = await brokerClient(repo(), t);
     const connect = async () => {
       const client = await CodexAppServerClient.connect(process.cwd(), { brokerEndpoint: session.endpoint });
@@ -553,19 +557,18 @@ test("a turn whose start is answered only after its client left is interrupted t
     await waitFor(() => turnStarts(before).length > 0);
     await client.close();
     await pending;
-    await waitFor(() => fake.entries().slice(before).some((entry) => entry.method === "turn/interrupt" && entry.params.threadId === thread.id), {
+    await waitFor(() => runtimeEntries(thread.id).some((entry) => entry.method === "turn/interrupt" && entry.params.threadId === thread.id), {
       timeoutMs: 5000
     });
   }));
 
 test("a turn that becomes active only after its client left is still interrupted", (t) =>
   withEnv({ FAKE_SUBSTRATE_MODE: "late-activation" }, async () => {
-    const before = fake.entries().length;
     const { client } = await brokerClient(repo(), t);
     const { thread } = await client.request("thread/start", {});
     await client.request("turn/start", { threadId: thread.id, input: [] });
     await client.close();
-    const seen = () => fake.entries().slice(before).map((entry) => (entry.event === "active" ? "active" : entry.method));
+    const seen = () => runtimeEntries(thread.id).map((entry) => (entry.event === "active" ? "active" : entry.method));
     await waitFor(() => seen().includes("thread/unsubscribe"), { timeoutMs: 6000 });
     const order = seen();
     assert.ok(order.indexOf("active") > 0, "the turn did start");
@@ -575,12 +578,11 @@ test("a turn that becomes active only after its client left is still interrupted
 
 test("the turn of a subagent that starts while its parent is interrupted is interrupted too", (t) =>
   withEnv({ FAKE_SUBSTRATE_MODE: "late-subagent-turn" }, async () => {
-    const before = fake.entries().length;
     const { client } = await brokerClient(repo(), t);
     const { thread } = await client.request("thread/start", {});
     await client.request("turn/start", { threadId: thread.id, input: [] });
     await client.close();
-    const interrupted = () => fake.entries().slice(before).filter((entry) => entry.method === "turn/interrupt").map((entry) => entry.params.threadId);
+    const interrupted = () => runtimeEntries(thread.id).filter((entry) => entry.method === "turn/interrupt").map((entry) => entry.params.threadId);
     await waitFor(() => interrupted().some((id) => id !== thread.id), { timeoutMs: 6000 });
     assert.equal(interrupted()[0], thread.id);
   }));
@@ -630,7 +632,7 @@ test("only a runtime that does not know the question about subagents is taken to
   ];
   await Promise.all(
     answers.map(async ([label, answer, ended]) => {
-      const socketPath = path.join(makeTempDir(), "broker.sock");
+      const endpoint = createBrokerEndpoint(makeTempDir());
       const broker = net.createServer((socket) => {
         let buffer = "";
         socket.on("error", () => {});
@@ -646,10 +648,10 @@ test("only a runtime that does not know the question about subagents is taken to
           }
         });
       });
-      await new Promise((resolve) => broker.listen(socketPath, () => resolve(undefined)));
+      await new Promise((resolve) => broker.listen(parseBrokerEndpoint(endpoint).path, () => resolve(undefined)));
       t.after(() => broker.close());
       const dir = repo();
-      saveBrokerSession(dir, { endpoint: `unix:${socketPath}`, pid: null });
+      saveBrokerSession(dir, { endpoint, pid: null });
       const outcome = await endSharedTurn(dir, { threadId: "thr", turnId: "turn" }, { timeoutMs: 1500 });
       assert.deepEqual([outcome.interrupted, outcome.ended], [true, ended], `${label}: ${outcome.detail}`);
     })
@@ -658,9 +660,9 @@ test("only a runtime that does not know the question about subagents is taken to
 
 test("ending a turn on a runtime that never answers is bounded, and leaves nothing open", async (t) => {
   const dir = repo();
-  const socketPath = path.join(makeTempDir(), "wedged.sock");
+  const endpoint = createBrokerEndpoint(makeTempDir());
   const wedged = net.createServer({ allowHalfOpen: true }, () => {});
-  await new Promise((resolve) => wedged.listen(socketPath, () => resolve(undefined)));
+  await new Promise((resolve) => wedged.listen(parseBrokerEndpoint(endpoint).path, () => resolve(undefined)));
   t.after(() => wedged.close());
   const source = `const { endSharedTurn } = await import(${JSON.stringify(pathToFileURL(path.join(path.dirname(SCRIPT), "lib", "codex.mjs")).href)});
     console.log(JSON.stringify(await endSharedTurn(process.cwd(), { threadId: "thr", turnId: "turn" }, { timeoutMs: 500 })));`;
@@ -668,7 +670,7 @@ test("ending a turn on a runtime that never answers is bounded, and leaves nothi
   // Its own process: it must be able to exit, with no socket left open.
   const child = spawn(process.execPath, ["--input-type=module", "-e", source], {
     cwd: dir,
-    env: { ...process.env, CODEX_COMPANION_APP_SERVER_ENDPOINT: `unix:${socketPath}` },
+    env: { ...process.env, CODEX_COMPANION_APP_SERVER_ENDPOINT: endpoint },
     stdio: ["ignore", "pipe", "inherit"]
   });
   t.after(() => child.kill("SIGKILL"));
@@ -685,12 +687,11 @@ test("ending a turn on a runtime that never answers is bounded, and leaves nothi
 
 test("a turn that has ended is not interrupted when its client leaves", (t) =>
   withEnv({ FAKE_SUBSTRATE_MODE: "normal" }, async () => {
-    const before = fake.entries().length;
     const { client } = await brokerClient(repo(), t);
     const { thread } = await client.request("thread/start", {});
     await client.request("turn/start", { threadId: thread.id, input: [] });
     await client.close();
-    const calls = () => fake.entries().slice(before).map((entry) => entry.method);
+    const calls = () => runtimeEntries(thread.id).map((entry) => entry.method);
     await waitFor(() => calls().includes("thread/unsubscribe"), { timeoutMs: 5000 });
     assert.equal(calls().includes("turn/interrupt"), false);
   }));
@@ -925,12 +926,14 @@ test("a followup whose thread cannot be resumed continues on a fresh thread with
     return JSON.parse(result.stdout);
   };
   cli("delegate", "--ticket", "cont", "--role", "investigate", "Investigate the thing.");
-  const first = cli("wait", "cont", "--timeout-ms", "20000");
+  const limit = process.platform === "win32" ? "60000" : "20000"; // Processes start slowly there.
+  const first = cli("wait", "cont", "--timeout-ms", limit);
+  assert.ok(first.ticket, JSON.stringify(first));
   const firstThread = first.ticket.threadId;
   assert.ok(firstThread);
   const before = fake.entries().length;
   cli("followup", "cont", "Dig into the second hypothesis.");
-  const second = cli("wait", "cont", "--timeout-ms", "20000");
+  const second = cli("wait", "cont", "--timeout-ms", limit);
   assert.notEqual(second.ticket.threadId, firstThread, "a fresh thread took over");
   assert.equal(second.job.result.threadReset.previousThreadId, firstThread);
   const ticket = JSON.parse(fs.readFileSync(resolveTicketFile(dir, "cont"), "utf8"));

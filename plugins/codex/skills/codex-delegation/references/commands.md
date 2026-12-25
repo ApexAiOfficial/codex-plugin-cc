@@ -60,9 +60,11 @@ Worktree tickets only. Per-file three-way merge (base = last integration point, 
 
 Records a decision with `--reason`. Accepting a worktree ticket with un-integrated changes is refused unless `--force`. Accepting removes the worktree (`--keep-worktree` to retain it); rejecting or abandoning keeps it. `close <ticket> --purge` removes a retained worktree later.
 
-## cancel <ticket|job>
+## cancel <ticket|job> [--close-record]
 
 Graceful: interrupt the live turn through the worker (partial evidence is recorded), then terminate the verified process tree only if it does not exit within about 10s. It says "Cancelled" only once the worker and its Codex process have ended. Otherwise it says "Not cancelled yet" with the reason, exits with code 1 and keeps the request open (`status` shows it; the job is listed as failed once its worker is gone); run it again, with the ticket or the job id. Until it is settled, `followup`, `integrate` and removing the worktree (also with `close --purge`) are refused. If a process that could not be verified is gone by the next cancel, the job is closed as failed ("could not be confirmed"), because what that process had started is not known. A job that has already ended is reported with its status, also with exit code 1.
+
+`--close-record` closes a job whose cancel could not be confirmed, as failed. It stops nothing, so use it only after you have looked at the pid that `cancel` named, and it is not this job's process. It is refused before a first `cancel`, and while a process proven to be the job's own still runs.
 
 ## preflight
 

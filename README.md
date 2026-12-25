@@ -278,15 +278,17 @@ Cancels an active Codex job.
 
 It asks Codex to end the turn and those of its subagents, stops what is left of the job, and says "Cancelled" only once that has really ended.
 If the end cannot be confirmed (for example, because a process cannot be verified as the job's own), it says "Not cancelled yet" with the reason, leaves that process alone, and keeps the request open so you can run the command again. If that process has gone by then but what it had started is not known, the job is closed as failed, not as cancelled.
+The answer names the process and how to look at it. If it is not the job's work, `/codex:cancel <job-id> --close-record` closes the job as failed. That stops nothing.
 `/codex:status` shows such an open request. If the job's own process is gone by then, the job is listed as failed. A ticket can be cancelled again by its name, and takes no follow-up until then.
 
-A review or task that runs in the foreground ends with its command: if the command is stopped, its Codex turn is interrupted too. Use `--background` for work that should go on.
+A review or task that runs in the foreground ends with its command: if the command is stopped, its Codex turn is interrupted too. The job is then listed as failed (phase `interrupted`), and `/codex:rescue --resume` goes on in the same Codex session. Use `--background` for work that should go on.
 
 Examples:
 
 ```bash
 /codex:cancel
 /codex:cancel task-abc123
+/codex:cancel task-abc123 --close-record
 ```
 
 ### `/codex:setup`

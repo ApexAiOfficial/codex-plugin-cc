@@ -27,6 +27,9 @@ jobs:
         with:
           node-version: 22
 
+      - name: Fetch the previous version, whose broker the upgrade test runs
+        run: git fetch --depth 1 origin refs/tags/v1.1.4:refs/tags/v1.1.4
+
       - name: Run the process tests
         run: node --test --test-reporter=spec tests/process.test.mjs
 
