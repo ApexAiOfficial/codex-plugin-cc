@@ -638,8 +638,9 @@ test("identity checks do not hold the state lock that finishing workers wait for
   const lock = path.join(resolveStateDir(dir), "state.lock");
   const bin = makeTempDir();
   const seen = path.join(bin, "seen");
-  // An old "ps:" marker is checked with ps on every Unix; this ps notes whether the lock is held.
-  fs.writeFileSync(path.join(bin, "ps"), `#!/bin/sh\nif [ -e "${lock}" ]; then echo locked >> "${seen}"; else echo free >> "${seen}"; fi\n`, { mode: 0o755 });
+  // An old "ps:" marker is checked with ps on every Unix; this ps notes whether the lock is held. (On macOS
+  // the lock's owner also looks itself up with ps, while it takes the lock.)
+  fs.writeFileSync(path.join(bin, "ps"), `#!/bin/sh\ncase " $* " in *" ${appServer.pid} "*) if [ -e "${lock}" ]; then echo locked; else echo free; fi >> "${seen}";; esac\n`, { mode: 0o755 });
   seedJobs(dir, { id: "task-slow-check", control: true, pid: worker.pid, pidMarker: worker.marker, appServerPid: appServer.pid, appServerMarker: "ps:earlier" });
   const status = await companion(["status", "task-slow-check"], { cwd: dir, env: env("normal", { PATH: `${bin}${path.delimiter}${env().PATH}` }) });
   assert.equal(status.status, 0, status.stderr);
