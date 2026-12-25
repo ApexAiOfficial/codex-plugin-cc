@@ -10,7 +10,7 @@ import {
   stopRecordedProcessTree
 } from "./process.mjs";
 import { ACTIVE_JOB_STATUSES, listJobs, upsertJob, withStateLock, writeJobFile } from "./state.mjs";
-import { appendLogLine, finishedJobFields, nowIso, reconcileActiveJobs } from "./tracked-jobs.mjs";
+import { appendLogLine, cancelUnderWay, finishedJobFields, nowIso, reconcileActiveJobs } from "./tracked-jobs.mjs";
 
 const GRACEFUL_CANCEL_TIMEOUT_MS = 10000;
 const OWN_END_POLL_MS = 200;
@@ -58,6 +58,50 @@ function reopen(workspaceRoot, jobId, { reason, detail, processes = [], unlisted
     const errorMessage = `Its command has ended, but the cancel is not confirmed: ${detail}. /codex:cancel ${jobId} checks again.`;
     return save(workspaceRoot, { ...readJob(workspaceRoot, jobId), status: "failed", phase: "failed", failureKind: "cancel-unconfirmed", errorMessage, cancelling: null, cancelProblem });
   });
+}
+
+/** The pids on the job's record that are proven to be its own processes, and still run. */
+function ownProcessesRunning(job) {
+  return [
+    { pid: job.pid, marker: job.pidMarker, commandHint: job.pidCommandHint },
+    { pid: job.appServerPid, marker: job.appServerMarker },
+    ...(job.cancelProblem?.processes ?? [])
+  ]
+    .filter(({ pid, marker, commandHint }) => Number.isInteger(pid) && probeProcessIdentity(pid, marker ?? null, { commandHint: commandHint ?? null }) === "same")
+    .map(({ pid }) => pid);
+}
+
+/**
+ * Close the record of a job whose cancel could not be confirmed, on the user's word: as failed, never
+ * as cancelled. It touches the record only: no process is signalled and no turn is interrupted. Refused
+ * while a process that is proven to be the job's own still runs, since that one can be cancelled.
+ */
+export function closeJobRecord(workspaceRoot, jobId) {
+  const job = readJob(workspaceRoot, jobId);
+  if (!isOpen(job)) {
+    return { job, confirmed: true, alreadyFinished: true };
+  }
+  if (cancelUnderWay(job)) {
+    throw new Error(`A cancel of ${jobId} is still at work. Wait for its answer first.`);
+  }
+  if (!job.cancelProblem) {
+    throw new Error(`Run \`/codex:cancel ${jobId}\` first. --close-record is only for a job whose cancel could not be confirmed.`);
+  }
+  const running = ownProcessesRunning(job);
+  if (running.length > 0) {
+    throw new Error(
+      `The record of ${jobId} stays open: pid ${running.join(", ")} is verified as its own process and still runs. Run \`/codex:cancel ${jobId}\` again, or end that process yourself.`
+    );
+  }
+  const errorMessage = `Closed by the user without confirmation; nothing was stopped by that. What was open: ${job.cancelProblem.detail}.`;
+  const closed = updateOpen(workspaceRoot, jobId, () => ({
+    ...finishedJobFields("failed"),
+    failureKind: "cancel-unconfirmed",
+    cancelling: null,
+    errorMessage
+  }));
+  appendLogLine(closed.logFile, errorMessage);
+  return { job: closed, confirmed: true, recordClosed: closed.failureKind === "cancel-unconfirmed" };
 }
 
 /** False once the recorded worker is gone, or its pid belongs to another process: nobody will answer. */
@@ -137,7 +181,12 @@ async function stopListed({ processes, unlisted }, options) {
   const { left, terminated } = await stopListedProcesses(processes, options);
   const problem =
     left.length > 0
-      ? { reason: "children-running", pid: left[0].pid, detail: `processes it started may still be running (pid ${pidList(left)})` }
+      ? {
+          reason: "children-running",
+          pid: left[0].pid,
+          detail: `processes it started may still be running (pid ${pidList(left)})`,
+          timedOut: terminated > 0
+        }
       : unlisted.size > 0
         ? { reason: "unlisted", pid: null, detail: "processes it started may still be running, and the system did not say which" }
         : null;
@@ -153,11 +202,12 @@ async function stopListed({ processes, unlisted }, options) {
 async function stopJobWork(cwd, workspaceRoot, jobId, { turnTimeoutMs = SHARED_TURN_MS, ...options } = {}) {
   const job = readJob(workspaceRoot, jobId);
   const { processes, unlisted, parents } = listJobProcesses(workspaceRoot, job, options);
-  const notEnded = (reason, pid, detail) => ({
+  const notEnded = (reason, pid, detail, timedOut = reason === "still-running") => ({
     ended: false,
     reason,
     pid,
     detail,
+    timedOut,
     processes: processes.filter((entry) => mayStillRun(entry.pid, entry.marker, options)),
     unlisted: [...unlisted]
   });
@@ -215,7 +265,7 @@ async function stopJobWork(cwd, workspaceRoot, jobId, { turnTimeoutMs = SHARED_T
   }
   const turn = await endSharedTurn(cwd, last, { timeoutMs: turnTimeoutMs });
   if (!turn.ended) {
-    return notEnded("turn-unconfirmed", null, `Codex did not confirm that turn ${last.turnId ?? "(unknown)"} ended: ${turn.detail}`);
+    return notEnded("turn-unconfirmed", null, `Codex did not confirm that turn ${last.turnId ?? "(unknown)"} ended: ${turn.detail}`, turn.timedOut);
   }
   return { ...outcome, interrupted: turn.interrupted };
 }
@@ -227,6 +277,7 @@ async function stopJobWork(cwd, workspaceRoot, jobId, { turnTimeoutMs = SHARED_T
  * may still run, and is a failed one ("worker-lost") once only what the worker left behind may.
  */
 export async function cancelJob(cwd, workspaceRoot, jobId, { gracefulMs = GRACEFUL_CANCEL_TIMEOUT_MS, stop = {} } = {}) {
+  const startedAt = Date.now();
   const requestedAt = nowIso();
   const cancelledFields = () => ({
     ...finishedJobFields("cancelled"),
@@ -235,7 +286,18 @@ export async function cancelJob(cwd, workspaceRoot, jobId, { gracefulMs = GRACEF
     failureKind: null,
     errorMessage: "Cancelled by user."
   });
-  const report = (current, extra = {}) => ({ job: current, confirmed: true, attempted: false, interrupted: false, detail: null, forced: false, ...extra });
+  const report = (current, extra = {}) => ({
+    job: current,
+    confirmed: true,
+    attempted: false,
+    interrupted: false,
+    detail: null,
+    forced: false,
+    waitedMs: Date.now() - startedAt,
+    // Whether the user can close the record instead: not while a process proven to be the job's runs.
+    ...(extra.confirmed === false && !extra.closed ? { closable: ownProcessesRunning(current).length === 0 } : {}),
+    ...extra
+  });
   let lost = false;
   let startedAlready = true;
   let job = updateOpen(workspaceRoot, jobId, (current) => {
@@ -292,13 +354,13 @@ export async function cancelJob(cwd, workspaceRoot, jobId, { gracefulMs = GRACEF
     } else if (interrupt.attempted && !interrupt.ended) {
       const turns = await endSharedTurn(cwd, job, { timeoutMs: SHARED_TURN_MS });
       result.interrupted ||= turns.interrupted;
-      problem = turns.ended ? null : { reason: "turn-unconfirmed", pid: null, detail: turns.detail };
+      problem = turns.ended ? null : { reason: "turn-unconfirmed", pid: null, detail: turns.detail, timedOut: turns.timedOut };
     }
     if (!problem) {
       return report(ownEnd, result);
     }
-    const { reason, pid, detail } = problem;
-    return report(reopen(workspaceRoot, jobId, problem), { ...result, confirmed: false, reason, pid, detail });
+    const { reason, pid, detail, timedOut } = problem;
+    return report(reopen(workspaceRoot, jobId, problem), { ...result, confirmed: false, reason, pid, detail, timedOut });
   }
   const hadOpenCancel = Boolean(job.cancelRequestedAt);
   const stopped = await stopJobWork(cwd, workspaceRoot, jobId, {
@@ -317,7 +379,7 @@ export async function cancelJob(cwd, workspaceRoot, jobId, { gracefulMs = GRACEF
     return report(job, { ...result, interrupted: result.interrupted || Boolean(stopped.interrupted), forced: stopped.forced, pidReused: stopped.pidReused });
   }
 
-  const { reason, detail, pid, processes, unlisted } = stopped;
+  const { reason, detail, pid, processes, unlisted, timedOut } = stopped;
   if (reason === "unlisted" && job.cancelProblem?.unlisted?.length > 0) {
     // Asked twice, and everything that could be checked is gone. There is nothing left to repeat, so the
     // request is closed, as failed: "cancelled" would claim more than is known.
@@ -339,5 +401,5 @@ export async function cancelJob(cwd, workspaceRoot, jobId, { gracefulMs = GRACEF
   reconcileActiveJobs(workspaceRoot);
   job = readJob(workspaceRoot, jobId);
   // The last of it can end between the check and this moment; then the job is recorded as cancelled.
-  return report(job, job.status === "cancelled" ? { ...result, forced: true } : { ...result, confirmed: false, reason, pid, detail });
+  return report(job, job.status === "cancelled" ? { ...result, forced: true } : { ...result, confirmed: false, reason, pid, detail, timedOut });
 }

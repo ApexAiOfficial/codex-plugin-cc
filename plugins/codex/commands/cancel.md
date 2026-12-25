@@ -1,6 +1,6 @@
 ---
 description: Cancel an active background Codex job in this repository
-argument-hint: '[job-id]'
+argument-hint: '[job-id] [--close-record]'
 disable-model-invocation: true
 allowed-tools: Bash(node:*)
 ---

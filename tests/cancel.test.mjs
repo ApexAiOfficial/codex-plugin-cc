@@ -3,7 +3,8 @@ import path from "node:path";
 import process from "node:process";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import net from "node:net";
 import { fileURLToPath } from "node:url";
 
 import { initGitRepo, makeTempDir } from "./helpers.mjs";
@@ -243,6 +244,8 @@ test("a cancel that cannot verify the process changes nothing about it, says so,
   assert.match(refused.stdout, /Not cancelled yet: task-unverified/);
   assert.match(refused.stdout, new RegExp(`pid ${worker.pid} is running, but it could not be verified as its process, so it was left alone`));
   assert.doesNotMatch(refused.stdout, /^Cancelled/m);
+  assert.match(refused.stdout, new RegExp(process.platform === "win32" ? `ProcessId=${worker.pid}"` : `ps -p ${worker.pid} `), "it says how to look at the process");
+  assert.match(refused.stdout, /`\/codex:cancel task-unverified --close-record` closes the job as failed\. It stops nothing\./);
   assert.equal(isRunning(worker.pid), true);
   const job = readJob(dir, "task-unverified");
   assert.equal(job.status, "running");
@@ -259,6 +262,83 @@ test("a cancel that cannot verify the process changes nothing about it, says so,
   assert.equal(repeated.status, 0, repeated.stdout);
   assert.match(repeated.stdout, /Cancelled task-unverified\./);
   assert.equal(readJob(dir, "task-unverified").cancelProblem, null);
+});
+
+test("the record of a job that can't be verified can be closed without stopping anything", async (t) => {
+  const dir = repo();
+  const process_ = await startProcess(t, IDLE);
+  seedJobs(dir, { id: "task-close", pid: process_.pid, pidMarker: null });
+  const close = (...args) => companion(["cancel", "task-close", "--close-record", ...args], { cwd: dir });
+
+  const early = await close();
+  assert.equal(early.status, 1);
+  assert.match(early.stderr, /Run `\/codex:cancel task-close` first/);
+  assert.equal(readJob(dir, "task-close").status, "running");
+
+  assert.equal((await companion(["cancel", "task-close"], { cwd: dir })).status, 1);
+  const closed = await close();
+  assert.equal(closed.status, 0, closed.stderr);
+  assert.match(closed.stdout, /Closed the record of task-close as failed\. Nothing was stopped\./);
+  assert.equal(isRunning(process_.pid), true, "closing the record stops nothing");
+  const job = readJob(dir, "task-close");
+  assert.deepEqual([job.status, job.failureKind, job.cancelProblem, job.pid], ["failed", "cancel-unconfirmed", null, null]);
+  assert.match(job.errorMessage, /Closed by the user without confirmation/);
+  const again = await companion(["cancel", "task-close"], { cwd: dir });
+  assert.match(again.stdout, /Nothing to cancel: task-close had already ended \(failed\)\./);
+  assert.equal(isRunning(process_.pid), true);
+});
+
+test("the record of a job stays open while a process proven to be its own runs", async (t) => {
+  const dir = repo();
+  const worker = await startProcess(t, IDLE);
+  seedJobs(dir, {
+    id: "task-own",
+    pid: worker.pid,
+    pidMarker: worker.marker,
+    cancelRequestedAt: new Date().toISOString(),
+    cancelProblem: { reason: "kill-failed", detail: "it could not be stopped", processes: [], unlisted: [] }
+  });
+  const refused = await companion(["cancel", "task-own", "--close-record"], { cwd: dir });
+  assert.equal(refused.status, 1);
+  assert.match(refused.stderr, new RegExp(`stays open: pid ${worker.pid} is verified as its own process and still runs`));
+  assert.equal(readJob(dir, "task-own").status, "running");
+  assert.equal(isRunning(worker.pid), true);
+});
+
+test("a cancel has a time limit, and says when that is what ended it", unixOnly, async (t) => {
+  const dir = repo();
+  // A runtime that accepts connections and never answers.
+  const socketPath = path.join(makeTempDir(), "wedged.sock");
+  const wedged = net.createServer({ allowHalfOpen: true }, (socket) => socket.on("error", () => {}));
+  await new Promise((resolve) => wedged.listen(socketPath, () => resolve(undefined)));
+  t.after(() => wedged.close());
+  const worker = await deadProcess();
+  seedJobs(dir, { id: "task-wedged", pid: worker.pid, pidMarker: worker.marker, threadId: "thr_wedged", turnId: "turn_wedged" });
+  const started = Date.now();
+  const outcome = await companion(["cancel", "task-wedged"], { cwd: dir, env: env("normal", { CODEX_COMPANION_APP_SERVER_ENDPOINT: `unix:${socketPath}` }) });
+  assert.equal(outcome.status, 1, outcome.stdout);
+  assert.match(outcome.stdout, /Not cancelled yet/);
+  assert.match(outcome.stdout, /The time limit was reached: this cancel stopped waiting after \d+ s\./);
+  assert.ok(Date.now() - started < 25000);
+});
+
+test("two cancels of one job at the same time both give the true answer", unixOnly, async (t) => {
+  const dir = repo();
+  const stubborn = await startProcess(t, `process.on("SIGTERM", () => {}); ${IDLE}`);
+  const appServer = await startProcess(t, IDLE);
+  seedJobs(dir, { id: "task-twice", pid: stubborn.pid, pidMarker: stubborn.marker, appServerPid: appServer.pid, appServerMarker: appServer.marker });
+  const cancel = () => companion(["cancel", "task-twice"], { cwd: dir }).then((outcome) => ({ ...outcome, stillRunning: isRunning(stubborn.pid) || isRunning(appServer.pid) }));
+  const first = cancel();
+  await waitFor(() => listJobs(dir)[0].cancelling);
+  for (const outcome of await Promise.all([first, cancel()])) {
+    assert.equal(outcome.status, 0, outcome.stdout + outcome.stderr);
+    assert.match(outcome.stdout, /Cancelled task-twice\./);
+    assert.equal(outcome.stillRunning, false, "neither says so before it is true");
+  }
+  assert.equal(readJob(dir, "task-twice").status, "cancelled");
+  const late = await cancel();
+  assert.equal(late.status, 1);
+  assert.match(late.stdout, /Nothing to cancel: task-twice had already ended \(cancelled\)\./);
 });
 
 test("a process that may not be signalled leaves the job active with the reason", unixOnly, async (t) => {
@@ -575,6 +655,7 @@ test("a status call during a cancel leaves the job to that cancel", unixOnly, as
     const poll = setInterval(() => reconcileActiveJobs(dir), 25);
     t.after(() => clearInterval(poll));
     const cancel = cancelWithDenied(dir, "task-polled", ...(denied ? [appServer.pid] : []));
+    await waitFor(() => listJobs(dir)[0].cancelling);
     const status = await companion(["status", "task-polled"], { cwd: dir });
     assert.match(status.stdout, /Cancel under way/);
     assert.doesNotMatch(status.stdout, /not confirmed/);
@@ -643,10 +724,13 @@ test("a job that completes while the cancel is under way keeps its result and is
     { args: [jobFile] }
   );
   seedJobs(dir, { id: "task-racing", control: true, pid: worker.pid, pidMarker: worker.marker });
-  const outcome = await companion(["cancel", "task-racing"], { cwd: dir });
-  assert.equal(outcome.status, 0, outcome.stderr);
-  assert.match(outcome.stdout, /Not cancelled: task-racing ended by itself first \(completed\)\./);
-  assert.match(outcome.stdout, /codex:result task-racing/);
+  const first = companion(["cancel", "task-racing"], { cwd: dir });
+  for (const outcome of await Promise.all([first, companion(["cancel", "task-racing"], { cwd: dir })])) {
+    // The later one may find that it had ended before it began.
+    assert.match(outcome.stdout, /(Not cancelled: task-racing ended by itself first|Nothing to cancel: task-racing had already ended) \(completed\)\./, outcome.stderr);
+  }
+  assert.equal((await first).status, 0, (await first).stderr);
+  assert.match((await first).stdout, /Not cancelled: [\s\S]*codex:result task-racing/);
   assert.equal(readJob(dir, "task-racing").rendered, "the result");
 });
 
@@ -784,8 +868,81 @@ test("a foreground task that is killed takes its Codex turn with it and is not l
     timeoutMs: 5000
   });
   const status = await companion(["status", job.id, "--json"], { cwd: dir });
-  assert.equal(JSON.parse(status.stdout).job.status, "failed");
-  assert.equal(JSON.parse(status.stdout).job.failureKind, "worker-lost");
+  const killed = JSON.parse(status.stdout).job;
+  assert.deepEqual([killed.status, killed.phase, killed.failureKind, killed.threadId], ["failed", "interrupted", "worker-lost", job.threadId]);
+  assert.match(killed.errorMessage, new RegExp(`Interrupted: its command was stopped .* kept in session ${job.threadId}`));
   const cancel = await companion(["cancel", job.id], { cwd: dir, env: env("hang-turn") });
   assert.match(cancel.stdout, /Nothing to cancel: .* had already ended \(failed\)/);
+  assert.equal(readJob(dir, job.id).threadId, job.threadId);
+
+  // What it did so far is not lost: the next command goes on in the same thread.
+  const resumed = spawn(process.execPath, [SCRIPT, "task", "--resume-last", "go on"], { cwd: dir, env: env("hang-turn"), stdio: "ignore" });
+  t.after(() => resumed.kill("SIGKILL"));
+  const since = (method) => fake.entries().slice(before).filter((entry) => entry.method === method && entry.params.threadId === job.threadId);
+  await waitFor(() => since("thread/resume").length === 1 && since("turn/start").length === 2, { timeoutMs: 20000 });
+});
+
+test("a foreground command that is killed ends no turn of a background job", async (t) => {
+  const dir = repo();
+  shutDownBrokerAfter(t, dir);
+  const before = fake.entries().length;
+  const running = (id) => listJobs(dir).find((job) => job.status === "running" && job.turnId && job.id !== id);
+  const launched = await companion(["task", "--background", "work"], { cwd: dir, env: env("hang-turn") });
+  assert.equal(launched.status, 0, launched.stderr);
+  const background = await waitFor(() => running(null), { timeoutMs: 20000 });
+  const child = spawn(process.execPath, [SCRIPT, "task", "work"], { cwd: dir, env: env("hang-turn"), stdio: "ignore" });
+  const foreground = await waitFor(() => running(background.id), { timeoutMs: 20000 });
+  child.kill("SIGKILL");
+  const interrupts = () => fake.entries().slice(before).filter((entry) => entry.method === "turn/interrupt").map((entry) => entry.params);
+  await waitFor(() => interrupts().length > 0, { timeoutMs: 5000 });
+  const status = JSON.parse((await companion(["status", "--json", "--all"], { cwd: dir })).stdout);
+  assert.deepEqual(status.running.map((job) => job.id), [background.id], "the background job runs on");
+  assert.equal(isRunning(background.pid), true);
+  assert.deepEqual(interrupts(), [{ threadId: foreground.threadId, turnId: foreground.turnId }]);
+  const cancelled = await companion(["cancel", background.id], { cwd: dir, env: env("hang-turn") });
+  assert.equal(cancelled.status, 0, cancelled.stdout);
+});
+
+// ------------------------------------------------------------------------------------------
+// After an upgrade: a shared broker that the previous version started runs on until it is idle
+
+test("commands of this version work with a broker that 1.1.4 started, and end the turns it leaves running", async (t) => {
+  const old = makeTempDir();
+  const archive = path.join(old, "plugin.tar");
+  try {
+    execFileSync("git", ["archive", "-o", archive, "v1.1.4", "plugins/codex"], { cwd: path.resolve(SCRIPTS, "..", "..", ".."), stdio: "pipe" });
+  } catch {
+    t.skip("the tag v1.1.4 is not in this clone");
+    return;
+  }
+  execFileSync("tar", ["-xf", "plugin.tar"], { cwd: old });
+  const oldScript = path.join(old, "plugins", "codex", "scripts", "codex-companion.mjs");
+  const dir = repo();
+  shutDownBrokerAfter(t, dir);
+  const before = fake.entries().length;
+  const interrupts = () => fake.entries().slice(before).filter((entry) => entry.method === "turn/interrupt").map((entry) => entry.params);
+  const runningTask = () => waitFor(() => listJobs(dir).find((job) => job.status === "running" && job.turnId), { timeoutMs: 20000 });
+
+  // A job of the old version is cancelled through the old broker.
+  const oldTask = runScript(oldScript, ["task", "work"], { cwd: dir, env: env("hang-turn") });
+  const oldJob = await runningTask();
+  const broker = loadBrokerSession(dir);
+  const cancelled = await companion(["cancel", oldJob.id], { cwd: dir, env: env("hang-turn") });
+  assert.equal(cancelled.status, 0, cancelled.stdout + cancelled.stderr);
+  assert.match(cancelled.stdout, /^Cancelled /m);
+  await oldTask;
+  assert.deepEqual(interrupts(), [{ threadId: oldJob.threadId, turnId: oldJob.turnId }]);
+
+  // A new command uses that broker too. If it is killed, the old broker lets its turn run on; cancel ends it.
+  const child = spawn(process.execPath, [SCRIPT, "task", "work"], { cwd: dir, env: env("hang-turn"), stdio: "ignore" });
+  const job = await runningTask();
+  assert.equal(loadBrokerSession(dir).pid, broker.pid, "the running broker is used, not replaced");
+  child.kill("SIGKILL");
+  await waitFor(() => !isRunning(child.pid));
+  const ended = await companion(["cancel", job.id], { cwd: dir, env: env("hang-turn") });
+  assert.equal(ended.status, 0, ended.stdout + ended.stderr);
+  assert.match(ended.stdout, /^Cancelled /m);
+  // Asked more than once, until Codex says that it has ended; never for another turn.
+  const asked = new Set(interrupts().slice(1).map(({ threadId, turnId }) => `${threadId} ${turnId}`));
+  assert.deepEqual([...asked], [`${job.threadId} ${job.turnId}`]);
 });

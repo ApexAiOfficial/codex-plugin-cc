@@ -26,7 +26,7 @@ import { resolveClaudeSessionPath } from "./lib/claude-session-transfer.mjs";
 import { readStdinIfPiped } from "./lib/fs.mjs";
 import { collectDoctorReport, renderDoctorReport } from "./lib/doctor.mjs";
 import { collectReviewContext, ensureGitRepository, resolveReviewTarget } from "./lib/git.mjs";
-import { cancelJob } from "./lib/job-cancel.mjs";
+import { cancelJob, closeJobRecord } from "./lib/job-cancel.mjs";
 import { binaryAvailable } from "./lib/process.mjs";
 import { createJobController } from "./lib/control-channel.mjs";
 import { resolveTicketJob, runTicketWorker, syncCancelledTicket, TICKET_COMMANDS } from "./lib/ticket-commands.mjs";
@@ -92,7 +92,7 @@ function printUsage() {
       "  node scripts/codex-companion.mjs transfer [--source <claude-jsonl>] [--json]",
       "  node scripts/codex-companion.mjs status [job-id] [--all] [--json]",
       "  node scripts/codex-companion.mjs result [job-id] [--json]",
-      "  node scripts/codex-companion.mjs cancel [job-id|ticket] [--json]",
+      "  node scripts/codex-companion.mjs cancel [job-id|ticket] [--close-record] [--json]",
       "  node scripts/codex-companion.mjs doctor [--json] [--cwd <path>]",
       "",
       "Delegated engineering tickets (durable, one Codex thread per ticket):",
@@ -1050,11 +1050,15 @@ function handleTaskResumeCandidate(argv) {
 async function handleCancel(argv) {
   const { options, positionals } = parseCommandInput(argv, {
     valueOptions: ["cwd"],
-    booleanOptions: ["json"]
+    booleanOptions: ["json", "close-record"]
   });
 
   const cwd = resolveCommandCwd(options);
   const rawReference = positionals[0] ?? "";
+  const closeRecord = Boolean(options["close-record"]);
+  if (closeRecord && !rawReference) {
+    throw new Error("--close-record needs the job id.");
+  }
   const root = resolveWorkspaceRoot(cwd);
   const ticketJobId = rawReference ? resolveTicketJob(root, rawReference) : null;
   if (!rawReference) {
@@ -1062,7 +1066,7 @@ async function handleCancel(argv) {
     reconcileActiveJobs(root);
   }
   const { workspaceRoot, job } = resolveCancelableJob(cwd, ticketJobId ?? rawReference, { env: process.env });
-  const outcome = await cancelJob(cwd, workspaceRoot, job.id);
+  const outcome = closeRecord ? closeJobRecord(workspaceRoot, job.id) : await cancelJob(cwd, workspaceRoot, job.id);
   syncCancelledTicket(workspaceRoot, outcome.job.ticketId);
 
   const payload = {
@@ -1071,11 +1075,16 @@ async function handleCancel(argv) {
     status: outcome.job.status,
     confirmed: outcome.confirmed,
     title: outcome.job.title,
-    turnInterruptAttempted: outcome.attempted,
-    turnInterrupted: outcome.interrupted,
-    interruptDetail: outcome.detail,
-    forcedTermination: outcome.forced,
-    ...(outcome.confirmed ? {} : { reason: outcome.reason, pid: outcome.pid })
+    ...(closeRecord
+      ? { recordClosed: Boolean(outcome.recordClosed) }
+      : {
+          turnInterruptAttempted: outcome.attempted,
+          turnInterrupted: outcome.interrupted,
+          interruptDetail: outcome.detail,
+          forcedTermination: outcome.forced,
+          waitedMs: outcome.waitedMs
+        }),
+    ...(outcome.confirmed ? {} : { reason: outcome.reason, pid: outcome.pid, timedOut: Boolean(outcome.timedOut) })
   };
   outputCommandResult(payload, renderCancelReport(outcome), options.json);
   if (!outcome.confirmed || outcome.alreadyFinished) {

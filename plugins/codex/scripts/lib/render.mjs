@@ -516,7 +516,16 @@ export function renderStoredJobResult(job, storedJob) {
   return `${lines.join("\n").trimEnd()}\n`;
 }
 
-export function renderCancelReport({ job, confirmed, alreadyFinished = false, closed = false, detail = null, pidReused = false }) {
+/** The command that shows which program has a pid. */
+function lookAtPid(pid) {
+  return process.platform === "win32"
+    ? `Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" | Select-Object CreationDate,CommandLine`
+    : `ps -p ${pid} -o pid,lstart,command`;
+}
+
+export function renderCancelReport(outcome) {
+  const { job, confirmed, alreadyFinished = false, closed = false, recordClosed = false, closable = false } = outcome;
+  const { detail = null, pid = null, pidReused = false, timedOut = false, waitedMs = 0 } = outcome;
   const lines = ["# Codex Cancel", ""];
   if (!confirmed) {
     lines.push(`Not cancelled${closed ? "" : " yet"}: ${job.id} could not be confirmed as stopped.`, "", `- Reason: ${String(detail ?? "unknown").replace(/\.+$/, "")}.`);
@@ -527,9 +536,16 @@ export function renderCancelReport({ job, confirmed, alreadyFinished = false, cl
         job.status === "failed"
           ? "- Its worker is gone, so the job is recorded as failed. The cancel stays open and `/codex:status` shows it."
           : `- The job stays ${job.status}.`,
-        `- Run \`/codex:cancel ${job.id}\` again, or look at that process yourself.`
+        ...(timedOut ? [`- The time limit was reached: this cancel stopped waiting after ${Math.max(1, Math.round(waitedMs / 1000))} s.`] : []),
+        `- Run \`/codex:cancel ${job.id}\` again later: it checks once more.`,
+        ...(pid ? [`- To see what pid ${pid} is: \`${lookAtPid(pid)}\``] : []),
+        ...(closable
+          ? [`- If that is not this job's work, or you don't want to wait for it: \`/codex:cancel ${job.id} --close-record\` closes the job as failed. It stops nothing.`]
+          : [])
       );
     }
+  } else if (recordClosed) {
+    lines.push(`Closed the record of ${job.id} as failed. Nothing was stopped.`, "", `- ${job.errorMessage}`);
   } else if (alreadyFinished) {
     lines.push(`Nothing to cancel: ${job.id} had already ended (${job.status}).`, "");
   } else if (job.status !== "cancelled") {

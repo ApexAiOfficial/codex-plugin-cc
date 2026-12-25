@@ -514,6 +514,36 @@ test("the turn of a client that disconnects is interrupted before its thread is 
     );
   }));
 
+// The broker is shared by every command of the workspace: a client that leaves must end nothing but its own turn.
+test("with two clients on one broker, only the turn of the one that leaves is interrupted", (t) =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "hang-turn" }, async () => {
+    const before = fake.entries().length;
+    const calls = (method) => fake.entries().slice(before).filter((entry) => entry.method === method).map((entry) => entry.params);
+    const { session, client: idle } = await brokerClient(repo(), t);
+    const connect = async () => {
+      const client = await CodexAppServerClient.connect(process.cwd(), { brokerEndpoint: session.endpoint });
+      t.after(() => client.close().catch(() => {}));
+      return client;
+    };
+    const worker = await connect();
+    const { thread: idleThread } = await idle.request("thread/start", {});
+    const { thread } = await worker.request("thread/start", {});
+    // Even one that has the same thread open.
+    await idle.request("thread/resume", { threadId: thread.id });
+    const { turn } = await worker.request("turn/start", { threadId: thread.id, input: [] });
+
+    await idle.close();
+    await waitFor(() => calls("thread/unsubscribe").some(({ threadId }) => threadId === idleThread.id), { timeoutMs: 5000 });
+    assert.deepEqual(calls("turn/interrupt"), [], "the turn of the client that stays goes on");
+
+    const next = await connect();
+    await worker.close();
+    const { thread: nextThread } = await waitFor(() => next.request("thread/start", {}).catch(() => null));
+    await next.request("turn/start", { threadId: nextThread.id, input: [] });
+    await waitFor(() => calls("thread/unsubscribe").some(({ threadId }) => threadId === thread.id), { timeoutMs: 5000 });
+    assert.deepEqual(calls("turn/interrupt"), [{ threadId: thread.id, turnId: turn.id }], "nor is the next client's turn ended");
+  }));
+
 test("a turn whose start is answered only after its client left is interrupted too", (t) =>
   withEnv({ FAKE_SUBSTRATE_MODE: "slow-turn-start" }, async () => {
     const before = fake.entries().length;
@@ -649,6 +679,7 @@ test("ending a turn on a runtime that never answers is bounded, and leaves nothi
   clearTimeout(limit);
   assert.equal(signal, null, "it exits by itself, far sooner than the two-minute RPC timeout");
   assert.equal(JSON.parse(output).ended, false);
+  assert.equal(JSON.parse(output).timedOut, true);
   assert.ok(Date.now() - started < 8000, "the answer comes within its own limits");
 });
 

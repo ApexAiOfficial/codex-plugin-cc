@@ -401,11 +401,18 @@ function lostWorkerFields(job) {
   if (job.cancelRequestedAt && ownRuntime && !anyLeft) {
     return { ...finishedJobFields("cancelled"), errorMessage: "Cancelled by user." };
   }
+  // A command in the foreground: whoever ran it stopped it, mostly for a time limit. The runtime ends
+  // its turn, but the thread with the work done so far is kept.
+  const interrupted = !job.control && !job.cancelRequestedAt && Boolean(job.threadId);
+  const ending = interrupted
+    ? `Interrupted: its command was stopped before it recorded a result.${job.jobClass === "task" ? ` What Codex did so far is kept in session ${job.threadId}; \`/codex:rescue --resume\` goes on with it.` : ""}`
+    : "The Codex worker process exited without recording a result.";
   const openCancel = { reason: "interrupted", detail: "the cancel ended before it could check that the work is over", at: nowIso(), ...job.cancelProblem };
   return {
     ...finishedJobFields("failed"),
+    ...(interrupted ? { phase: "interrupted" } : {}),
     failureKind: "worker-lost",
-    errorMessage: `The Codex worker process exited without recording a result.${describeLeftovers(job, left)}`,
+    errorMessage: `${ending}${describeLeftovers(job, left)}`,
     // Kept while it may run: it is the only handle on that process.
     ...(left.server ? { appServerPid: left.server.pid, appServerMarker: left.server.marker } : {}),
     // The request stays open, and visible, until a cancel proves that the work is over.

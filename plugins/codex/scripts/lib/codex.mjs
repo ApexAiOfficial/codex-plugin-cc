@@ -1213,15 +1213,22 @@ async function endSubagentTurns(client, { threadId, turnId }, deadline) {
  * End a job's turn on the workspace's shared broker, and those of its subagents. `interrupted` says
  * that this call ended the job's own turn, `ended` that none of them is running any more: Codex answers
  * turn/interrupt only after the turn has ended, and refuses it when no such turn is active. Bounded by
- * `timeoutMs`, connecting included.
+ * `timeoutMs`, connecting included; `timedOut` says that this limit ended the wait.
  */
 export async function endSharedTurn(cwd, { threadId = null, turnId = null }, { timeoutMs = 8000 } = {}) {
-  const outcome = (ended, interrupted, detail) => ({ attempted: Boolean(threadId), ended, interrupted, detail });
+  const deadline = Date.now() + timeoutMs;
+  const outcome = (ended, interrupted, detail) => ({
+    attempted: Boolean(threadId),
+    ended,
+    interrupted,
+    detail,
+    // A timer can fire a moment early.
+    timedOut: !ended && Date.now() >= deadline - 50
+  });
   const brokerEndpoint = process.env[BROKER_ENDPOINT_ENV] ?? loadBrokerSession(cwd)?.endpoint ?? null;
   if (!threadId || !brokerEndpoint) {
     return { ...outcome(true, false, threadId ? "no shared Codex runtime is running" : "no Codex thread was started"), attempted: false };
   }
-  const deadline = Date.now() + timeoutMs;
   let client = null;
   try {
     client = await CodexAppServerClient.connect(cwd, { brokerEndpoint, connectTimeoutMs: timeoutMs });
