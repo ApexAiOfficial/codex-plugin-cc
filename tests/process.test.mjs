@@ -266,7 +266,7 @@ test("stopListedProcesses escalates to SIGKILL and never signals a different inc
     { pid: process.pid, marker: "not-this-incarnation" }
   ];
   const outcome = await stopListedProcesses(listed, { graceMs: 300, killImpl });
-  assert.deepEqual(outcome, { terminated: 1, killed: 1, left: [] });
+  assert.deepEqual(outcome, { terminated: 1, killed: 1, left: [], timedOut: false });
   assert.deepEqual(signals, [
     [stubborn.pid, "SIGTERM"],
     [stubborn.pid, "SIGKILL"]

@@ -79,7 +79,8 @@ import {
   renderTicketDetail,
   renderTicketList,
   renderTurnCard,
-  renderVerification
+  renderVerification,
+  turnOutcome
 } from "./ticket-render.mjs";
 
 const DEFAULT_MAX_PARALLEL_TICKETS = 3;
@@ -232,12 +233,11 @@ function markJob(workspaceRoot, jobId, field) {
 // ---------------------------------------------------------------------------------------------
 // Ticket lifecycle
 
-/** How a turn ended, for its ticket. A turn whose cancel is not confirmed is not "cancelled", whatever its worker reported. */
 function turnEnding(job) {
   const payload = job.result ?? null;
   const unconfirmed = job.failureKind === "cancel-unconfirmed";
   return {
-    outcome: unconfirmed ? job.failureKind : payload?.outcome ?? (job.status === "cancelled" ? "cancelled" : job.failureKind ?? "error"),
+    outcome: turnOutcome(job, payload) ?? "error",
     summary: (unconfirmed && job.errorMessage) || payload?.report?.summary || shorten(firstLine(payload?.rawOutput), 200) || job.errorMessage || null
   };
 }

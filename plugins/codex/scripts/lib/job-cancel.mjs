@@ -60,6 +60,14 @@ function reopen(workspaceRoot, jobId, { reason, detail, processes = [], unlisted
   });
 }
 
+/** A job that recorded its own end as cancelled, and a cancel has proven that: no other cancel, which saw less, may open it again. */
+function markProven(workspaceRoot, seen) {
+  return withStateLock(workspaceRoot, () => {
+    const job = readJob(workspaceRoot, seen.id);
+    return job.status === "cancelled" && !job.cancelledAt ? save(workspaceRoot, { ...job, cancelledAt: nowIso() }) : seen;
+  });
+}
+
 /** The pids on the job's record that are proven to be its own processes, and still run. */
 function ownProcessesRunning(job) {
   return [
@@ -364,7 +372,7 @@ export async function cancelJob(cwd, workspaceRoot, jobId, { gracefulMs = GRACEF
       problem = turns.ended ? null : { reason: "turn-unconfirmed", pid: null, detail: turns.detail, timedOut: turns.timedOut };
     }
     if (!problem) {
-      return report(ownEnd, result);
+      return report(markProven(workspaceRoot, ownEnd), result);
     }
     const { reason, pid, detail, timedOut } = problem;
     return report(reopen(workspaceRoot, jobId, problem), { ...result, confirmed: false, reason, pid, detail, timedOut });
@@ -381,6 +389,7 @@ export async function cancelJob(cwd, workspaceRoot, jobId, { gracefulMs = GRACEF
     }
     job = updateOpen(workspaceRoot, jobId, () => ({ ...cancelledFields(), cancelRequestedAt: job.cancelRequestedAt ?? requestedAt }));
     if (job.status === "cancelled") {
+      job = markProven(workspaceRoot, job);
       appendLogLine(job.logFile, lost ? "Cancelled by user: stopped what its lost worker had left running." : "Cancelled by user.");
     }
     return report(job, { ...result, interrupted: result.interrupted || Boolean(stopped.interrupted), forced: stopped.forced, pidReused: stopped.pidReused });

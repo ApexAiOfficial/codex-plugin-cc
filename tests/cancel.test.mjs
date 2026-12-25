@@ -686,6 +686,7 @@ test("a worker that ends by itself during a cancel is not taken as proof for wha
     assert.equal(isRunning(child), denied);
     const job = readJob(dir, "task-own-end");
     assert.deepEqual([job.status, job.cancelProblem?.reason], denied ? ["failed", "children-running"] : ["cancelled", undefined]);
+    assert.equal(Boolean(job.cancelledAt), !denied, "marked as proven, so that no other cancel opens it again");
   }
 });
 
@@ -748,6 +749,9 @@ test("a ticket calls its turn cancelled only once that is confirmed", async (t) 
   const ticket = () => JSON.parse(fs.readFileSync(file, "utf8"));
   assert.equal((await companion(["tickets"], { cwd: dir })).status, 0);
   assert.deepEqual([ticket().state, ticket().lastOutcome], ["needs-review", "cancel-unconfirmed"]);
+  const card = await companion(["show", "T2"], { cwd: dir });
+  assert.match(card.stdout, /turn 1: cancelled, but it could not be confirmed/, card.stderr);
+  assert.match(card.stdout, / cancel T2`\. Until that is settled, the ticket takes no follow-up\./);
   const cancelled = await companion(["cancel", "T2"], { cwd: dir });
   assert.match(cancelled.stdout, /Cancelled ticket-open\./, cancelled.stderr);
   assert.equal(isRunning(left.pid), false);
