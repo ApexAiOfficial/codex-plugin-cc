@@ -12,7 +12,7 @@ jobs:
   process-control:
     name: Process control (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -29,3 +29,11 @@ jobs:
 
       - name: Run the process tests
         run: node --test --test-reporter=spec tests/process.test.mjs
+
+      - name: Run the cancel tests
+        if: always()
+        run: node --test --test-reporter=spec tests/cancel.test.mjs
+
+      - name: Run the broker and SessionEnd tests
+        if: always()
+        run: node --test --test-reporter=spec tests/substrate.test.mjs
