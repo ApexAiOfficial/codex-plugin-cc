@@ -277,6 +277,11 @@ function endStatus(stored, status) {
 function ownEndFields(stored, status) {
   const ended = endStatus(stored, status);
   const problem = stored?.cancelProblem;
+  if (ended === "cancelled" && stored.failureKind === "cancel-unconfirmed" && !problem) {
+    // Closed without proof (`--close-record`, or a cancel that had nothing left to check), and its worker
+    // was still there after all. That worker's end proves nothing about what it had started.
+    return { ...finishedJobFields("failed"), failureKind: stored.failureKind, errorMessage: stored.errorMessage };
+  }
   if (ended === "cancelled" && !cancelUnderWay(stored) && (problem?.processes?.length > 0 || problem?.unlisted?.length > 0)) {
     return {
       ...finishedJobFields("failed"),
@@ -317,7 +322,9 @@ export async function runTrackedJob(job, runner, options = {}) {
       // A cancel that already landed wins over a late completion write.
       const finished = ownEndFields(stored, execution.statusOverride ?? completionStatus);
       const base = { ...runningRecord, ...(stored ?? {}) };
-      const errorMessage = finished.errorMessage ?? (finished.status === "failed" ? execution.errorMessage ?? base.errorMessage ?? null : base.errorMessage ?? null);
+      // A result clears what an earlier look at the job had to say about it.
+      const reason = finished.status === "completed" ? null : base.errorMessage ?? null;
+      const errorMessage = finished.errorMessage ?? (finished.status === "failed" ? execution.errorMessage ?? reason : reason);
       const failureKind = finished.failureKind ?? execution.failureKind ?? null;
       writeJobFile(job.workspaceRoot, job.id, {
         ...base,
@@ -416,7 +423,7 @@ function lostWorkerFields(job) {
   // everything a cancel listed. A turn on the shared broker is not proven over from here.
   const ownRuntime = Boolean(job.control || job.appServerPid);
   if (job.cancelRequestedAt && ownRuntime && !anyLeft) {
-    return { ...finishedJobFields("cancelled"), errorMessage: "Cancelled by user." };
+    return { ...finishedJobFields("cancelled"), cancelledAt: nowIso(), errorMessage: "Cancelled by user." };
   }
   // A command in the foreground: whoever ran it stopped it, mostly for a time limit. The runtime ends
   // its turn, but the thread with the work done so far is kept.

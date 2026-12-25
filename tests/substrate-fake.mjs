@@ -78,7 +78,9 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       const id = "thr_" + process.pid + "_" + nextThread++;
       threads.set(id, { status: "idle", turns: [] });
       send({ id: message.id, result: { thread: thread(id), model: "fake", sandbox: { type: "readOnly", networkAccess: false } } });
-      return send({ method: "thread/started", params: { thread: thread(id) } });
+      const started = () => send({ method: "thread/started", params: { thread: thread(id) } });
+      // "late-thread-started": the announcement arrives after the answer, when another client may be asking.
+      return MODE === "late-thread-started" ? void setTimeout(started, 300) : started();
     }
     case "thread/resume": {
       if (MODE === "resume-unsupported") {
@@ -210,7 +212,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
         setTimeout(() => process.exit(3), 150);
         return;
       }
-      if (MODE === "hang-turn" || MODE === "interrupt-fails" || MODE === "late-subagent-turn") {
+      if (["hang-turn", "interrupt-fails", "late-subagent-turn", "late-thread-started"].includes(MODE)) {
         return;
       }
       if (MODE === "chatty-turn") {

@@ -548,6 +548,27 @@ test("with two clients on one broker, only the turn of the one that leaves is in
     assert.deepEqual(calls("turn/interrupt"), [{ threadId: thread.id, turnId: turn.id }], "nor is the next client's turn ended");
   }));
 
+// Seen on Windows: the announcement of a new thread came while another client was asking, which then counted as
+// an owner of it too. So nothing was interrupted or released when the thread's own client was killed.
+test("a thread announced late belongs to the client that started it, not to the one asking by then", (t) =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "late-thread-started" }, async () => {
+    const dir = repo();
+    const { session, client: first } = await brokerClient(dir, t);
+    const second = await CodexAppServerClient.connect(dir, { brokerEndpoint: session.endpoint });
+    t.after(() => second.close().catch(() => {}));
+    const announced = [];
+    second.setNotificationHandler((message) => message.method === "thread/started" && announced.push(message.params.thread.id));
+    const { thread } = await first.request("thread/start", {});
+    const { thread: other } = await second.request("thread/start", {});
+    await second.request("turn/start", { threadId: other.id, input: [] });
+    await waitFor(() => announced.includes(other.id), { timeoutMs: 5000 });
+    assert.deepEqual(announced, [other.id], "a client's turn is told of no thread that is not its own");
+    await first.close();
+    const released = () => runtimeEntries(thread.id).filter((entry) => entry.method === "thread/unsubscribe").map((entry) => entry.params.threadId);
+    await waitFor(() => released().includes(thread.id), { timeoutMs: 5000 });
+    assert.deepEqual(released(), [thread.id]);
+  }));
+
 test("a turn whose start is answered only after its client left is interrupted too", (t) =>
   withEnv({ FAKE_SUBSTRATE_MODE: "slow-turn-start" }, async () => {
     const before = fake.entries().length;

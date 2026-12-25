@@ -71,6 +71,12 @@ function ownProcessesRunning(job) {
     .map(({ pid }) => pid);
 }
 
+function assertNoCancelUnderWay(job) {
+  if (cancelUnderWay(job)) {
+    throw new Error(`A cancel of ${job.id} is still at work. Wait for its answer first.`);
+  }
+}
+
 /**
  * Close the record of a job whose cancel could not be confirmed, on the user's word: as failed, never
  * as cancelled. It touches the record only: no process is signalled and no turn is interrupted. Refused
@@ -81,9 +87,7 @@ export function closeJobRecord(workspaceRoot, jobId) {
   if (!isOpen(job)) {
     return { job, confirmed: true, alreadyFinished: true };
   }
-  if (cancelUnderWay(job)) {
-    throw new Error(`A cancel of ${jobId} is still at work. Wait for its answer first.`);
-  }
+  assertNoCancelUnderWay(job);
   if (!job.cancelProblem) {
     throw new Error(`Run \`/codex:cancel ${jobId}\` first. --close-record is only for a job whose cancel could not be confirmed.`);
   }
@@ -94,14 +98,17 @@ export function closeJobRecord(workspaceRoot, jobId) {
     );
   }
   const errorMessage = `Closed by the user without confirmation; nothing was stopped by that. What was open: ${job.cancelProblem.detail}.`;
-  const closed = updateOpen(workspaceRoot, jobId, () => ({
-    ...finishedJobFields("failed"),
-    failureKind: "cancel-unconfirmed",
-    cancelling: null,
-    errorMessage
-  }));
-  appendLogLine(closed.logFile, errorMessage);
-  return { job: closed, confirmed: true, recordClosed: closed.failureKind === "cancel-unconfirmed" };
+  let recordClosed = false;
+  const closed = updateOpen(workspaceRoot, jobId, (current) => {
+    // The look at its processes can take seconds, and another cancel may have started meanwhile.
+    assertNoCancelUnderWay(current);
+    recordClosed = true;
+    return { ...finishedJobFields("failed"), failureKind: "cancel-unconfirmed", cancelling: null, errorMessage };
+  });
+  if (recordClosed) {
+    appendLogLine(closed.logFile, errorMessage);
+  }
+  return { job: closed, confirmed: true, recordClosed, alreadyFinished: !recordClosed };
 }
 
 /** False once the recorded worker is gone, or its pid belongs to another process: nobody will answer. */
@@ -178,14 +185,14 @@ function listJobProcesses(workspaceRoot, job, options) {
 
 /** Stop the listed processes that are still there. `problem` says why some of them may go on, or is null. */
 async function stopListed({ processes, unlisted }, options) {
-  const { left, terminated } = await stopListedProcesses(processes, options);
+  const { left, terminated, timedOut } = await stopListedProcesses(processes, options);
   const problem =
     left.length > 0
       ? {
           reason: "children-running",
           pid: left[0].pid,
           detail: `processes it started may still be running (pid ${pidList(left)})`,
-          timedOut: terminated > 0
+          timedOut
         }
       : unlisted.size > 0
         ? { reason: "unlisted", pid: null, detail: "processes it started may still be running, and the system did not say which" }
@@ -380,6 +387,11 @@ export async function cancelJob(cwd, workspaceRoot, jobId, { gracefulMs = GRACEF
   }
 
   const { reason, detail, pid, processes, unlisted, timedOut } = stopped;
+  const recorded = readJob(workspaceRoot, jobId);
+  if (recorded.status === "cancelled" && !recorded.cancelledAt) {
+    // Its command recorded that end while it was being stopped. Not everything is proven to be over.
+    reopen(workspaceRoot, jobId, stopped);
+  }
   if (reason === "unlisted" && job.cancelProblem?.unlisted?.length > 0) {
     // Asked twice, and everything that could be checked is gone. There is nothing left to repeat, so the
     // request is closed, as failed: "cancelled" would claim more than is known.

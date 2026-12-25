@@ -281,7 +281,7 @@ If the end cannot be confirmed (for example, because a process cannot be verifie
 The answer names the process and how to look at it. If it is not the job's work, `/codex:cancel <job-id> --close-record` closes the job as failed. That stops nothing.
 `/codex:status` shows such an open request. If the job's own process is gone by then, the job is listed as failed. A ticket can be cancelled again by its name, and takes no follow-up until then.
 
-A review or task that runs in the foreground ends with its command: if the command is stopped, its Codex turn is interrupted too. The job is then listed as failed (phase `interrupted`), and `/codex:rescue --resume` goes on in the same Codex session. Use `--background` for work that should go on.
+A review or task that runs in the foreground ends with its command: if the command is stopped, its Codex turn is interrupted too. The job is then listed as failed (phase `interrupted`). `/codex:rescue --resume` goes on with a task in the same Codex session; a review has to be run again. Use `--background` for work that should go on.
 
 Examples:
 

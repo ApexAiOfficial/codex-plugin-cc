@@ -302,6 +302,12 @@ async function main() {
     if (message.method === "thread/started" && message.params?.thread?.id) {
       const threadId = message.params.thread.id;
       const parentThreadId = message.params.thread.parentThreadId ?? null;
+      // Announced after the answer that named it, a thread already has its owner (or that one has left). The
+      // client asking by now must not become one too: the thread's turn would outlive its own client.
+      const settled = threadOwners.get(threadId)?.size > 0 || orphanThreads.has(threadId);
+      if (!parentThreadId && settled && !threadOwners.get(threadId)?.has(target)) {
+        return;
+      }
       // A subagent belongs to its parent's owners only, never to whichever client happens to be
       // streaming when it starts; a top-level thread belongs to the socket receiving the stream.
       const owners = parentThreadId ? [...(threadOwners.get(parentThreadId) ?? [])] : target ? [target] : [];

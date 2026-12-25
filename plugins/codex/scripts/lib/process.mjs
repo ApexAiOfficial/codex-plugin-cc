@@ -577,7 +577,7 @@ export async function stopListedProcesses(listed, options = {}) {
   const stillThere = () => listed.filter(({ pid, marker }) => mayStillRun(pid, marker, options));
   const terminated = signalVerified(listed, "SIGTERM");
   if (terminated.length === 0) {
-    return { terminated: 0, killed: 0, left: stillThere() };
+    return { terminated: 0, killed: 0, left: stillThere(), timedOut: false };
   }
   // Identity was verified before signalling; while waiting, liveness is enough (and cheap
   // everywhere), and the SIGKILL below verifies identity again.
@@ -591,7 +591,9 @@ export async function stopListedProcesses(listed, options = {}) {
   while (stillThere().length > 0 && Date.now() < killDeadline) {
     await sleep(STOP_POLL_MS);
   }
-  return { terminated: terminated.length, killed, left: stillThere() };
+  const left = stillThere();
+  // One that took the signal and is still there was waited for; one that refused it was not.
+  return { terminated: terminated.length, killed, left, timedOut: left.some((entry) => terminated.includes(entry)) };
 }
 
 function hasExited(child) {

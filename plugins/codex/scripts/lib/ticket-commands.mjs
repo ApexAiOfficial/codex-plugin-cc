@@ -232,18 +232,28 @@ function markJob(workspaceRoot, jobId, field) {
 // ---------------------------------------------------------------------------------------------
 // Ticket lifecycle
 
+/** How a turn ended, for its ticket. A turn whose cancel is not confirmed is not "cancelled", whatever its worker reported. */
+function turnEnding(job) {
+  const payload = job.result ?? null;
+  const unconfirmed = job.failureKind === "cancel-unconfirmed";
+  return {
+    outcome: unconfirmed ? job.failureKind : payload?.outcome ?? (job.status === "cancelled" ? "cancelled" : job.failureKind ?? "error"),
+    summary: (unconfirmed && job.errorMessage) || payload?.report?.summary || shorten(firstLine(payload?.rawOutput), 200) || job.errorMessage || null
+  };
+}
+
 function finalizeTicketTurn(workspaceRoot, ticketId, job) {
   return updateTicket(workspaceRoot, ticketId, (ticket) => {
     if (ticket.activeJobId !== job.id) {
       return;
     }
     const payload = job.result ?? null;
-    const outcome = payload?.outcome ?? (job.status === "cancelled" ? "cancelled" : job.failureKind ?? "error");
+    const { outcome, summary } = turnEnding(job);
     ticket.state = "needs-review";
     ticket.activeJobId = null;
     ticket.lastJobId = job.id;
     ticket.lastOutcome = outcome;
-    ticket.lastSummary = payload?.report?.summary || shorten(firstLine(payload?.rawOutput), 200) || job.errorMessage || null;
+    ticket.lastSummary = summary;
     if (payload?.threadReset) {
       ticket.threadHistory = [...(ticket.threadHistory ?? []), { ...payload.threadReset, replacedBy: payload.threadId ?? null, turn: payload.turn }];
     }
@@ -1323,9 +1333,24 @@ export function resolveTicketJob(workspaceRoot, reference) {
 /** Bring a ticket's own record in line after its job was cancelled. */
 export function syncCancelledTicket(workspaceRoot, ticketId) {
   const ticket = ticketId ? readTicket(workspaceRoot, ticketId) : null;
-  if (ticket) {
-    syncTicket(workspaceRoot, ticket);
+  const current = ticket && syncTicket(workspaceRoot, ticket);
+  const job = current?.lastJobId && !current.activeJobId ? readStoredJob(workspaceRoot, current.lastJobId) : null;
+  if (!job || turnEnding(job).outcome === current.lastOutcome) {
+    return;
   }
+  // The ticket had taken the turn as unconfirmed or lost; this cancel has settled it.
+  updateTicket(workspaceRoot, ticketId, (fresh) => {
+    if (fresh.lastJobId !== job.id || fresh.activeJobId) {
+      return;
+    }
+    const { outcome, summary } = turnEnding(job);
+    fresh.lastOutcome = outcome;
+    fresh.lastSummary = summary;
+    const turn = fresh.turns.find((entry) => entry.jobId === job.id);
+    if (turn) {
+      turn.outcome = outcome;
+    }
+  });
 }
 
 /** Finished ticket turns from this session that nothing has surfaced to Claude yet. */
