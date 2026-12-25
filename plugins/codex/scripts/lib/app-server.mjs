@@ -44,6 +44,10 @@ const CLOSE_TERM_MS = 50;
 const CLOSE_KILL_MS = 2000;
 const CLOSE_DEADLINE_MS = 4000;
 const CLOSE_DESCENDANT_GRACE_MS = 1000;
+// Windows only: the time for PowerShell to list those processes, and to verify them again.
+const CLOSE_LIST_MS = 3000;
+// How long a broker connection may take to close before it is cut.
+const BROKER_CLOSE_MS = 1000;
 
 /** Wall-clock budget for one request; 0 disables. command/exec runs to completion before replying. */
 export function resolveRpcTimeoutMs(method, params, override) {
@@ -331,11 +335,14 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
     // The app-server's own children (stdio MCP servers; the native binary behind the npm `codex`
     // wrapper) are not stopped by signalling the app-server alone, and once it is gone they are
     // reparented and can no longer be found. So they are listed while it still runs, and any
-    // that outlive it are stopped below (upstream #543). Windows uses taskkill /T instead.
+    // that outlive it are stopped below (upstream #543). On Windows one look costs a PowerShell
+    // start, so there is only the first; a later taskkill /T finds the tree itself.
     const descendants = new Map();
+    let listed = false;
     const listDescendants = () => {
-      if (running()) {
-        for (const entry of listDescendantProcesses(proc.pid)) {
+      if (running() && !(listed && process.platform === "win32")) {
+        listed = true;
+        for (const entry of listDescendantProcesses(proc.pid, { deadline: Date.now() + CLOSE_LIST_MS }) ?? []) {
           descendants.set(`${entry.pid}:${entry.marker}`, entry);
         }
       }
@@ -371,7 +378,10 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
     }
     if (descendants.size > 0) {
       // Bounded: SIGTERM, then SIGKILL after a short grace, and only to verified incarnations.
-      await stopListedProcesses([...descendants.values()], { graceMs: CLOSE_DESCENDANT_GRACE_MS }).catch(() => {});
+      await stopListedProcesses([...descendants.values()], {
+        graceMs: CLOSE_DESCENDANT_GRACE_MS,
+        deadline: Date.now() + CLOSE_LIST_MS
+      }).catch(() => {});
     }
   }
 
@@ -406,8 +416,15 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
   }
 
   async initialize() {
+    // `connectTimeoutMs` bounds both steps: a wedged broker accepts the connection and never answers.
+    const timeoutMs = this.options.connectTimeoutMs;
     await new Promise((resolve, reject) => {
       const target = parseBrokerEndpoint(this.endpoint);
+      if (timeoutMs) {
+        const timer = setTimeout(() => reject(new Error(`the shared Codex runtime did not accept a connection within ${timeoutMs}ms`)), timeoutMs);
+        void this.exitPromise.then(() => clearTimeout(timer));
+        timer.unref?.();
+      }
       this.socket = net.createConnection({ path: target.path });
       this.socket.setEncoding("utf8");
       this.socket.on("connect", resolve);
@@ -425,10 +442,14 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
       });
     });
 
-    await this.request("initialize", {
-      clientInfo: this.options.clientInfo ?? DEFAULT_CLIENT_INFO,
-      capabilities: this.options.capabilities ?? DEFAULT_CAPABILITIES
-    });
+    await this.request(
+      "initialize",
+      {
+        clientInfo: this.options.clientInfo ?? DEFAULT_CLIENT_INFO,
+        capabilities: this.options.capabilities ?? DEFAULT_CAPABILITIES
+      },
+      timeoutMs ? { timeoutMs } : {}
+    );
     this.notify("initialized", {});
   }
 
@@ -439,10 +460,13 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
     }
 
     this.closed = true;
+    // A wedged broker never closes its end, and an open socket would keep this process alive.
+    const timer = setTimeout(() => this.socket?.destroy(), BROKER_CLOSE_MS);
     if (this.socket) {
       this.socket.end();
     }
     await this.exitPromise;
+    clearTimeout(timer);
   }
 
   sendMessage(message) {
@@ -471,7 +495,14 @@ export class CodexAppServerClient {
     const client = brokerEndpoint
       ? new BrokerCodexAppServerClient(cwd, { ...options, brokerEndpoint })
       : new SpawnedCodexAppServerClient(cwd, options);
-    await client.initialize();
+    try {
+      await client.initialize();
+    } catch (error) {
+      if (client instanceof BrokerCodexAppServerClient) {
+        client.socket?.destroy();
+      }
+      throw error;
+    }
     return client;
   }
 }

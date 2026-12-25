@@ -1,5 +1,7 @@
 // Modified by ApexAiOfficial from the original in openai/codex-plugin-cc (Apache-2.0). See NOTICE.
 
+import { cancelUnderWay } from "./tracked-jobs.mjs";
+
 function severityRank(severity) {
   switch (severity) {
     case "critical":
@@ -134,6 +136,12 @@ function pushJobDetails(lines, job, options = {}) {
   if (job.phase) {
     lines.push(`  Phase: ${job.phase}`);
   }
+  if (cancelUnderWay(job)) {
+    // Until it is done, what is on record is not its outcome.
+    lines.push("  Cancel under way");
+  } else if (job.cancelProblem || (job.cancelRequestedAt && (job.status === "queued" || job.status === "running"))) {
+    lines.push(`  Cancel requested, not confirmed${job.cancelProblem?.detail ? `: ${job.cancelProblem.detail}` : ""}`);
+  }
   if (options.showElapsed && job.elapsed) {
     lines.push(`  Elapsed: ${job.elapsed}`);
   }
@@ -150,7 +158,7 @@ function pushJobDetails(lines, job, options = {}) {
   if (job.logFile && options.showLog) {
     lines.push(`  Log: ${job.logFile}`);
   }
-  if ((job.status === "queued" || job.status === "running") && options.showCancelHint) {
+  if ((job.cancelProblem || job.status === "queued" || job.status === "running") && options.showCancelHint) {
     lines.push(`  Cancel: /codex:cancel ${job.id}`);
   }
   if (job.status !== "queued" && job.status !== "running" && options.showResultHint) {
@@ -508,14 +516,46 @@ export function renderStoredJobResult(job, storedJob) {
   return `${lines.join("\n").trimEnd()}\n`;
 }
 
-export function renderCancelReport(job) {
-  const lines = [
-    "# Codex Cancel",
-    "",
-    `Cancelled ${job.id}.`,
-    ""
-  ];
+/** The command that shows which program has a pid. */
+function lookAtPid(pid) {
+  return process.platform === "win32"
+    ? `Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" | Select-Object CreationDate,CommandLine`
+    : `ps -p ${pid} -o pid,lstart,command`;
+}
 
+export function renderCancelReport(outcome) {
+  const { job, confirmed, alreadyFinished = false, closed = false, recordClosed = false, closable = false } = outcome;
+  const { detail = null, pid = null, pidReused = false, timedOut = false, waitedMs = 0 } = outcome;
+  const lines = ["# Codex Cancel", ""];
+  if (!confirmed) {
+    lines.push(`Not cancelled${closed ? "" : " yet"}: ${job.id} could not be confirmed as stopped.`, "", `- Reason: ${String(detail ?? "unknown").replace(/\.+$/, "")}.`);
+    if (closed) {
+      lines.push("- Everything that can be checked from here is gone, so the job is closed as failed. Look for leftover Codex processes yourself.");
+    } else {
+      lines.push(
+        job.status === "failed"
+          ? "- Its worker is gone, so the job is recorded as failed. The cancel stays open and `/codex:status` shows it."
+          : `- The job stays ${job.status}.`,
+        ...(timedOut ? [`- The time limit was reached: this cancel stopped waiting after ${Math.max(1, Math.round(waitedMs / 1000))} s.`] : []),
+        `- Run \`/codex:cancel ${job.id}\` again later: it checks once more.`,
+        ...(pid ? [`- To see what pid ${pid} is: \`${lookAtPid(pid)}\``] : []),
+        ...(closable
+          ? [`- If that is not this job's work, or you don't want to wait for it: \`/codex:cancel ${job.id} --close-record\` closes the job as failed. It stops nothing.`]
+          : [])
+      );
+    }
+  } else if (recordClosed) {
+    lines.push(`Closed the record of ${job.id} as failed. Nothing was stopped.`, "", `- ${job.errorMessage}`);
+  } else if (alreadyFinished) {
+    lines.push(`Nothing to cancel: ${job.id} had already ended (${job.status}).`, "");
+  } else if (job.status !== "cancelled") {
+    lines.push(`Not cancelled: ${job.id} ended by itself first (${job.status}).`, "", `- Its result: \`/codex:result ${job.id}\``);
+  } else {
+    lines.push(`Cancelled ${job.id}.`, "");
+  }
+  if (pidReused) {
+    lines.push("- Its own process had already ended. Another program has that pid now and was left alone.");
+  }
   if (job.title) {
     lines.push(`- Title: ${job.title}`);
   }

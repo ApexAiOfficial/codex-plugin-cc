@@ -97,6 +97,8 @@ export function describeOutcome(outcome) {
       return "stopped: Codex authentication failed (run /codex:setup)";
     case "worker-lost":
       return "worker process died without a result";
+    case "cancel-unconfirmed":
+      return "cancelled, but it could not be confirmed that everything it started has ended";
     default:
       return outcome ?? "unknown";
   }
@@ -124,6 +126,11 @@ export function suggestNextSteps(ticket, outcome, companion) {
       ];
     case "quota":
     case "transient":
+    case "cancel-unconfirmed":
+      return [
+        `Check again whether everything has ended: \`${cmd(`cancel ${id}`)}\`. Until that is settled, the ticket takes no follow-up.`,
+        `Then continue the same thread: \`${cmd(`followup ${id}`)}\`, or \`${cmd(`close ${id} --abandoned --reason "…"`)}\`.`
+      ];
     case "worker-lost":
     case "cancelled":
       return [`Continue the same thread when ready: \`${cmd(`followup ${id}`)}\`, or \`${cmd(`close ${id} --abandoned --reason "…"`)}\`.`];
@@ -132,9 +139,17 @@ export function suggestNextSteps(ticket, outcome, companion) {
   }
 }
 
+/** How a turn ended. One whose cancel is not confirmed is not "cancelled", whatever its worker reported. */
+export function turnOutcome(job, payload) {
+  if (job?.failureKind === "cancel-unconfirmed") {
+    return job.failureKind;
+  }
+  return payload?.outcome ?? (job?.status === "cancelled" ? "cancelled" : job?.failureKind ?? (job?.status === "failed" ? "error" : null));
+}
+
 /** The compact card Claude sees when a ticket turn finishes. */
 export function renderTurnCard(ticket, job, payload, { companion }) {
-  const outcome = payload?.outcome ?? job?.failureKind ?? (job?.status === "failed" ? "error" : null);
+  const outcome = turnOutcome(job, payload);
   const report = payload?.report ?? null;
   const evidence = payload?.evidence ?? null;
   const lines = [

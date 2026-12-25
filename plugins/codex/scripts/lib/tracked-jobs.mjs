@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import process from "node:process";
 
-import { getProcessStartMarker, probeProcessIdentity } from "./process.mjs";
+import { getProcessStartMarker, isProcessAlive, mayStillRun, probeProcessIdentity } from "./process.mjs";
 import {
   ACTIVE_JOB_STATUSES,
   listJobs,
@@ -52,7 +52,8 @@ function normalizeProgressEvent(value) {
       turnId: typeof value.turnId === "string" && value.turnId.trim() ? value.turnId.trim() : null,
       stderrMessage: value.stderrMessage == null ? null : String(value.stderrMessage).trim(),
       logTitle: typeof value.logTitle === "string" && value.logTitle.trim() ? value.logTitle.trim() : null,
-      logBody: value.logBody == null ? null : String(value.logBody).trimEnd()
+      logBody: value.logBody == null ? null : String(value.logBody).trimEnd(),
+      appServer: value.appServer ?? null
     };
   }
 
@@ -63,7 +64,8 @@ function normalizeProgressEvent(value) {
     turnId: null,
     stderrMessage: String(value ?? "").trim(),
     logTitle: null,
-    logBody: null
+    logBody: null,
+    appServer: null
   };
 }
 
@@ -126,6 +128,12 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
     if (normalized.turnId && normalized.turnId !== lastTurnId) {
       lastTurnId = normalized.turnId;
       patch.turnId = normalized.turnId;
+      changed = true;
+    }
+
+    if (normalized.appServer) {
+      patch.appServerPid = normalized.appServer.pid;
+      patch.appServerMarker = normalized.appServer.marker;
       changed = true;
     }
 
@@ -244,6 +252,48 @@ export function enqueueDetachedJob({ scriptPath, cwd, job, request, logFile }) {
   return queued;
 }
 
+/** What every finished job's record has in common: nothing of it runs any more. */
+export function finishedJobFields(status) {
+  return {
+    status,
+    phase: status === "completed" ? "done" : status,
+    pid: null,
+    appServerPid: null,
+    appServerMarker: null,
+    cancelProblem: null,
+    completedAt: nowIso()
+  };
+}
+
+/** The status of a job that ended by itself: a cancel that was asked for explains a failure. */
+function endStatus(stored, status) {
+  return stored?.status === "cancelled" || (stored?.cancelRequestedAt && status === "failed") ? "cancelled" : status;
+}
+
+/**
+ * The fields of a job that ended by itself. If a cancel of it was cut short, what that cancel had listed
+ * is still unchecked: the job is not called cancelled then, and the request stays open.
+ */
+function ownEndFields(stored, status) {
+  const ended = endStatus(stored, status);
+  const problem = stored?.cancelProblem;
+  if (ended === "cancelled" && stored.failureKind === "cancel-unconfirmed" && !problem) {
+    // Closed without proof (`--close-record`, or a cancel that had nothing left to check), and its worker
+    // was still there after all. That worker's end proves nothing about what it had started.
+    return { ...finishedJobFields("failed"), failureKind: stored.failureKind, errorMessage: stored.errorMessage };
+  }
+  if (ended === "cancelled" && !cancelUnderWay(stored) && (problem?.processes?.length > 0 || problem?.unlisted?.length > 0)) {
+    return {
+      ...finishedJobFields("failed"),
+      cancelling: null,
+      cancelProblem: problem,
+      failureKind: "cancel-unconfirmed",
+      errorMessage: `Its command has ended, but the cancel is not confirmed: ${problem.detail}. /codex:cancel ${stored.id} checks again.`
+    };
+  }
+  return finishedJobFields(ended);
+}
+
 export async function runTrackedJob(job, runner, options = {}) {
   const runningRecord = {
     ...job,
@@ -256,6 +306,10 @@ export async function runTrackedJob(job, runner, options = {}) {
     logFile: options.logFile ?? job.logFile ?? null
   };
   withStateLock(job.workspaceRoot, () => {
+    // Cancelled while it was queued: the cancel already said so, and it must stay true.
+    if (TERMINAL_JOB_STATUSES.has(readStoredJobOrNull(job.workspaceRoot, job.id)?.status)) {
+      throw new Error(`Job ${job.id} ended before its worker started; not running it.`);
+    }
     writeJobFile(job.workspaceRoot, job.id, runningRecord);
     upsertJob(job.workspaceRoot, indexRecord(runningRecord));
   });
@@ -263,75 +317,56 @@ export async function runTrackedJob(job, runner, options = {}) {
   try {
     const execution = await runner();
     const completionStatus = execution.exitStatus === 0 ? "completed" : "failed";
-    const completedAt = nowIso();
     withStateLock(job.workspaceRoot, () => {
       const stored = readStoredJobOrNull(job.workspaceRoot, job.id);
       // A cancel that already landed wins over a late completion write.
-      const status = stored?.status === "cancelled" ? "cancelled" : (execution.statusOverride ?? completionStatus);
-      const phase = status === "completed" ? "done" : status;
+      const finished = ownEndFields(stored, execution.statusOverride ?? completionStatus);
       const base = { ...runningRecord, ...(stored ?? {}) };
-      const errorMessage = status === "failed" ? execution.errorMessage ?? base.errorMessage ?? null : base.errorMessage ?? null;
+      // A result clears what an earlier look at the job had to say about it.
+      const reason = finished.status === "completed" ? null : base.errorMessage ?? null;
+      const errorMessage = finished.errorMessage ?? (finished.status === "failed" ? execution.errorMessage ?? reason : reason);
+      const failureKind = finished.failureKind ?? execution.failureKind ?? null;
       writeJobFile(job.workspaceRoot, job.id, {
         ...base,
-        status,
+        ...finished,
         threadId: execution.threadId ?? base.threadId ?? null,
         turnId: execution.turnId ?? base.turnId ?? null,
-        pid: null,
-        phase,
-        completedAt,
-        failureKind: execution.failureKind ?? null,
+        failureKind,
         errorMessage,
         result: execution.payload,
         rendered: execution.rendered
       });
       upsertJob(job.workspaceRoot, {
         id: job.id,
-        status,
+        ...finished,
         threadId: execution.threadId ?? null,
         turnId: execution.turnId ?? null,
         summary: execution.summary,
-        phase,
-        failureKind: execution.failureKind ?? null,
-        errorMessage,
-        pid: null,
-        completedAt
+        failureKind,
+        errorMessage
       });
     });
     appendLogBlock(options.logFile ?? job.logFile ?? null, "Final output", execution.rendered);
     return execution;
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : String(error);
-    const completedAt = nowIso();
     withStateLock(job.workspaceRoot, () => {
       const existing = readStoredJobOrNull(job.workspaceRoot, job.id) ?? runningRecord;
-      const status = existing.status === "cancelled" ? "cancelled" : "failed";
+      const finished = { errorMessage: existing.errorMessage ?? errorMessage, ...ownEndFields(existing, "failed") };
       writeJobFile(job.workspaceRoot, job.id, {
         ...existing,
-        status,
-        phase: status,
-        errorMessage: existing.errorMessage ?? errorMessage,
-        pid: null,
-        completedAt,
+        ...finished,
         logFile: options.logFile ?? job.logFile ?? existing.logFile ?? null
       });
       upsertJob(job.workspaceRoot, {
         id: job.id,
-        status,
-        phase: status,
-        pid: null,
-        errorMessage: existing.errorMessage ?? errorMessage,
-        completedAt
+        ...finished
       });
     });
     throw error;
   }
 }
 
-/**
- * Reconcile jobs recorded as active against real processes. A worker that died without
- * recording a result (crash, OOM, reboot, killed shell) is marked failed with failureKind
- * "worker-lost" instead of staying "running" forever. Returns the ids that were reconciled.
- */
 function isWorkerDead(job) {
   if (!Number.isInteger(job.pid)) {
     // A queued job whose worker never recorded a pid: the launch did not complete.
@@ -342,8 +377,89 @@ function isWorkerDead(job) {
   return identity === "gone" || identity === "different";
 }
 
+// No cancel takes this long; past it, a live pid in `cancelling` is somebody else's.
+const CANCEL_LEASE_MS = 2 * 60 * 1000;
+
+/**
+ * True while a cancel is at work on the job. It stops the worker before it checks the rest, so a job
+ * whose worker is gone is not lost then: the cancel records the outcome itself.
+ */
+export function cancelUnderWay(job) {
+  const by = job.cancelling;
+  return Boolean(by) && isProcessAlive(by.pid) && Date.now() - Date.parse(by.at) < CANCEL_LEASE_MS;
+}
+
+/** What the job's record still names after its worker is gone, and is not proven to have ended. */
+export function jobLeftovers(job) {
+  const server = { pid: job.appServerPid ?? null, marker: job.appServerMarker ?? null };
+  const serverIdentity = Number.isInteger(server.pid) ? probeProcessIdentity(server.pid, server.marker) : "gone";
+  return {
+    server: serverIdentity === "same" || serverIdentity === "unknown" ? server : null,
+    serverVerified: serverIdentity === "same",
+    processes: (job.cancelProblem?.processes ?? []).filter(({ pid, marker }) => mayStillRun(pid, marker)),
+    // What some of its processes had started could not be listed before they were gone.
+    unlisted: (job.cancelProblem?.unlisted ?? []).length > 0
+  };
+}
+
+function describeLeftovers(job, { server, serverVerified, processes, unlisted }) {
+  const cancel = `/codex:cancel ${job.id}`;
+  if (server) {
+    return serverVerified
+      ? ` The Codex process it started (pid ${server.pid}) is still running; ${cancel} stops it.`
+      : ` Pid ${server.pid}, the Codex process it started, may still be running; that could not be verified. ${cancel} checks again.`;
+  }
+  if (processes.length > 0) {
+    return ` Processes it started may still be running (pid ${processes.map(({ pid }) => pid).join(", ")}); ${cancel} checks again.`;
+  }
+  return unlisted ? " Processes it started may still be running." : "";
+}
+
+/** How a job ends whose worker is gone without a result of its own. */
+function lostWorkerFields(job) {
+  const left = jobLeftovers(job);
+  const anyLeft = Boolean(left.server || left.processes.length > 0 || left.unlisted);
+  // Proof that nothing is left: the job had an app-server of its own, that one is gone too, and so is
+  // everything a cancel listed. A turn on the shared broker is not proven over from here.
+  const ownRuntime = Boolean(job.control || job.appServerPid);
+  if (job.cancelRequestedAt && ownRuntime && !anyLeft) {
+    return { ...finishedJobFields("cancelled"), cancelledAt: nowIso(), errorMessage: "Cancelled by user." };
+  }
+  // A command in the foreground: whoever ran it stopped it, mostly for a time limit. The runtime ends
+  // its turn, but the thread with the work done so far is kept.
+  const interrupted = !job.control && !job.cancelRequestedAt && Boolean(job.threadId);
+  const ending = interrupted
+    ? `Interrupted: its command was stopped before it recorded a result.${job.jobClass === "task" ? ` What Codex did so far is kept in session ${job.threadId}; \`/codex:rescue --resume\` goes on with it.` : ""}`
+    : "The Codex worker process exited without recording a result.";
+  const openCancel = { reason: "interrupted", detail: "the cancel ended before it could check that the work is over", at: nowIso(), ...job.cancelProblem };
+  return {
+    ...finishedJobFields("failed"),
+    ...(interrupted ? { phase: "interrupted" } : {}),
+    failureKind: "worker-lost",
+    errorMessage: `${ending}${describeLeftovers(job, left)}`,
+    // Kept while it may run: it is the only handle on that process.
+    ...(left.server ? { appServerPid: left.server.pid, appServerMarker: left.server.marker } : {}),
+    // The request stays open, and visible, until a cancel proves that the work is over.
+    ...(job.cancelRequestedAt ? { cancelProblem: { ...openCancel, processes: left.processes } } : {})
+  };
+}
+
+/**
+ * Reconcile jobs recorded as active against real processes. A worker that died without
+ * recording a result (crash, OOM, reboot, killed shell) is marked failed with failureKind
+ * "worker-lost" instead of staying "running" forever, or cancelled if a cancel had been asked for
+ * and nothing is left. A job that a cancel is working on right now is left to that cancel.
+ * Returns the ids that were reconciled.
+ */
 export function reconcileActiveJobs(workspaceRoot) {
-  const candidates = listJobs(workspaceRoot).filter((job) => ACTIVE_JOB_STATUSES.has(job.status) && isWorkerDead(job));
+  // Identity checks can take seconds each on Windows, so all of them come before the lock: workers
+  // that are recording their results wait for the same one.
+  const candidates = listJobs(workspaceRoot)
+    .filter((job) => ACTIVE_JOB_STATUSES.has(job.status) && isWorkerDead(job))
+    .map((job) => {
+      const seen = { ...job, ...readStoredJobOrNull(workspaceRoot, job.id) };
+      return { seen, lost: ACTIVE_JOB_STATUSES.has(seen.status) && !cancelUnderWay(seen) ? lostWorkerFields(seen) : null };
+    });
   if (candidates.length === 0) {
     return [];
   }
@@ -351,9 +467,9 @@ export function reconcileActiveJobs(workspaceRoot) {
   const reconciled = [];
   withStateLock(workspaceRoot, () => {
     const fresh = new Map(listJobs(workspaceRoot).map((job) => [job.id, job]));
-    for (const candidate of candidates) {
-      const job = fresh.get(candidate.id);
-      if (!job || !ACTIVE_JOB_STATUSES.has(job.status) || !isWorkerDead(job)) {
+    for (const { seen, lost } of candidates) {
+      const job = fresh.get(seen.id);
+      if (!job || !ACTIVE_JOB_STATUSES.has(job.status)) {
         continue;
       }
       const stored = readStoredJobOrNull(workspaceRoot, job.id);
@@ -361,37 +477,32 @@ export function reconcileActiveJobs(workspaceRoot) {
         // The worker finished its job file but died before updating the index.
         upsertJob(workspaceRoot, {
           id: job.id,
-          status: stored.status,
+          ...finishedJobFields(stored.status),
           phase: stored.phase ?? stored.status,
-          pid: null,
+          appServerPid: stored.appServerPid ?? null,
+          appServerMarker: stored.appServerMarker ?? null,
+          cancelProblem: stored.cancelProblem ?? null,
           completedAt: stored.completedAt ?? nowIso()
         });
         reconciled.push(job.id);
         continue;
       }
-      const completedAt = nowIso();
-      const errorMessage = "The Codex worker process exited without recording a result.";
-      writeJobFile(workspaceRoot, job.id, {
-        ...(stored ?? job),
-        status: "failed",
-        phase: "failed",
-        failureKind: "worker-lost",
-        errorMessage,
-        pid: null,
-        completedAt
-      });
-      upsertJob(workspaceRoot, {
-        id: job.id,
-        status: "failed",
-        phase: "failed",
-        failureKind: "worker-lost",
-        errorMessage,
-        pid: null,
-        completedAt
-      });
-      appendLogLine(job.logFile, errorMessage);
+      if (!lost || !sameEvidence(seen, { ...job, ...stored })) {
+        // A cancel is at work on it, or the record has changed since it was checked: next time.
+        continue;
+      }
+      writeJobFile(workspaceRoot, job.id, { ...(stored ?? job), ...lost });
+      upsertJob(workspaceRoot, { id: job.id, ...lost });
+      appendLogLine(job.logFile, lost.errorMessage);
       reconciled.push(job.id);
     }
   });
   return reconciled;
+}
+
+/** True while everything lostWorkerFields was decided on still stands. */
+function sameEvidence(before, now) {
+  const evidence = ({ status, pid, pidMarker, control, appServerPid, appServerMarker, cancelRequestedAt, cancelling, cancelProblem }) =>
+    JSON.stringify([status, pid, pidMarker, control, appServerPid, appServerMarker, cancelRequestedAt, cancelling, cancelProblem].map((value) => value ?? null));
+  return evidence(before) === evidence(now);
 }

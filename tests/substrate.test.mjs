@@ -1,15 +1,16 @@
 import fs from "node:fs";
+import net from "node:net";
 import path from "node:path";
 import process from "node:process";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { initGitRepo, makeTempDir } from "./helpers.mjs";
 import { installSubstrateFake } from "./substrate-fake.mjs";
 import { CodexAppServerClient } from "../plugins/codex/scripts/lib/app-server.mjs";
-import { createBrokerEndpoint } from "../plugins/codex/scripts/lib/broker-endpoint.mjs";
+import { createBrokerEndpoint, parseBrokerEndpoint } from "../plugins/codex/scripts/lib/broker-endpoint.mjs";
 import {
   clearBrokerUses,
   ensureBrokerSession,
@@ -20,9 +21,9 @@ import {
   saveBrokerSession,
   sendBrokerShutdown
 } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
-import { runAppServerTurn } from "../plugins/codex/scripts/lib/codex.mjs";
+import { endSharedTurn, runAppServerTurn } from "../plugins/codex/scripts/lib/codex.mjs";
 import { getProcessStartMarker, isProcessAlive } from "../plugins/codex/scripts/lib/process.mjs";
-import { resolveTicketFile } from "../plugins/codex/scripts/lib/state.mjs";
+import { resolveTicketFile, upsertJob } from "../plugins/codex/scripts/lib/state.mjs";
 import { run } from "./helpers.mjs";
 
 const SCRIPT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "plugins", "codex", "scripts", "codex-companion.mjs");
@@ -165,6 +166,12 @@ test("every turn sends an explicit sandbox policy, so privilege never carries ov
 
 // ------------------------------------------------------------------------------------------
 // Broker lifecycle (#706/#707, #453, #762/#768)
+
+/** What the app-server that runs this thread was asked. The log is shared: a broker of an earlier test may still be closing. */
+function runtimeEntries(threadId) {
+  const pid = Number(threadId.split("_")[1]);
+  return fake.entries().filter((entry) => entry.pid === pid);
+}
 
 async function brokerClient(dir, t) {
   const session = await ensureBrokerSession(dir, { env: process.env });
@@ -493,6 +500,300 @@ test("a thread resumed for a client that left before the answer is still release
     await waitFor(() => released().includes(shared.id));
   }));
 
+// Regression (#634, #228, #432): the broker let the turn of a client that was killed run on, so Codex
+// kept working, and possibly writing, for a command that no longer existed.
+test("the turn of a client that disconnects is interrupted before its thread is released", (t) =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "hang-turn" }, async () => {
+    const { client } = await brokerClient(repo(), t);
+    const { thread } = await client.request("thread/start", {});
+    const { turn } = await client.request("turn/start", { threadId: thread.id, input: [] });
+    await client.close();
+    const calls = () => runtimeEntries(thread.id).filter((entry) => ["turn/interrupt", "thread/unsubscribe"].includes(entry.method));
+    await waitFor(() => calls().some((entry) => entry.method === "thread/unsubscribe"), { timeoutMs: 5000 });
+    assert.deepEqual(
+      calls().map((entry) => [entry.method, entry.params]),
+      [
+        ["turn/interrupt", { threadId: thread.id, turnId: turn.id }],
+        ["thread/unsubscribe", { threadId: thread.id }]
+      ]
+    );
+  }));
+
+// The broker is shared by every command of the workspace: a client that leaves must end nothing but its own turn.
+test("with two clients on one broker, only the turn of the one that leaves is interrupted", (t) =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "hang-turn" }, async () => {
+    const calls = (method) => runtimeEntries(thread.id).filter((entry) => entry.method === method).map((entry) => entry.params);
+    const { session, client: idle } = await brokerClient(repo(), t);
+    const connect = async () => {
+      const client = await CodexAppServerClient.connect(process.cwd(), { brokerEndpoint: session.endpoint });
+      t.after(() => client.close().catch(() => {}));
+      return client;
+    };
+    const worker = await connect();
+    const { thread: idleThread } = await idle.request("thread/start", {});
+    const { thread } = await worker.request("thread/start", {});
+    // Even one that has the same thread open.
+    await idle.request("thread/resume", { threadId: thread.id });
+    const { turn } = await worker.request("turn/start", { threadId: thread.id, input: [] });
+
+    await idle.close();
+    await waitFor(() => calls("thread/unsubscribe").some(({ threadId }) => threadId === idleThread.id), { timeoutMs: 5000 });
+    assert.deepEqual(calls("turn/interrupt"), [], "the turn of the client that stays goes on");
+
+    const next = await connect();
+    await worker.close();
+    const { thread: nextThread } = await waitFor(() => next.request("thread/start", {}).catch(() => null));
+    await next.request("turn/start", { threadId: nextThread.id, input: [] });
+    await waitFor(() => calls("thread/unsubscribe").some(({ threadId }) => threadId === thread.id), { timeoutMs: 5000 });
+    assert.deepEqual(calls("turn/interrupt"), [{ threadId: thread.id, turnId: turn.id }], "nor is the next client's turn ended");
+  }));
+
+// Seen on Windows: the announcement of a new thread came while another client was asking, which then counted as
+// an owner of it too. So nothing was interrupted or released when the thread's own client was killed.
+test("a thread announced late belongs to the client that started it, not to the one asking by then", (t) =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "late-thread-started" }, async () => {
+    const dir = repo();
+    const { session, client: first } = await brokerClient(dir, t);
+    const second = await CodexAppServerClient.connect(dir, { brokerEndpoint: session.endpoint });
+    t.after(() => second.close().catch(() => {}));
+    const announced = [];
+    second.setNotificationHandler((message) => message.method === "thread/started" && announced.push(message.params.thread.id));
+    const { thread } = await first.request("thread/start", {});
+    const { thread: other } = await second.request("thread/start", {});
+    await second.request("turn/start", { threadId: other.id, input: [] });
+    await waitFor(() => announced.includes(other.id), { timeoutMs: 5000 });
+    assert.deepEqual(announced, [other.id], "a client's turn is told of no thread that is not its own");
+    await first.close();
+    const released = () => runtimeEntries(thread.id).filter((entry) => entry.method === "thread/unsubscribe").map((entry) => entry.params.threadId);
+    await waitFor(() => released().includes(thread.id), { timeoutMs: 5000 });
+    assert.deepEqual(released(), [thread.id]);
+  }));
+
+test("a turn whose start is answered only after its client left is interrupted too", (t) =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "slow-turn-start" }, async () => {
+    const before = fake.entries().length;
+    const { client } = await brokerClient(repo(), t);
+    const { thread } = await client.request("thread/start", {});
+    const pending = client.request("turn/start", { threadId: thread.id, input: [] }).catch(() => null);
+    await waitFor(() => turnStarts(before).length > 0);
+    await client.close();
+    await pending;
+    await waitFor(() => runtimeEntries(thread.id).some((entry) => entry.method === "turn/interrupt" && entry.params.threadId === thread.id), {
+      timeoutMs: 5000
+    });
+  }));
+
+test("a turn that becomes active only after its client left is still interrupted", (t) =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "late-activation" }, async () => {
+    const { client } = await brokerClient(repo(), t);
+    const { thread } = await client.request("thread/start", {});
+    await client.request("turn/start", { threadId: thread.id, input: [] });
+    await client.close();
+    const seen = () => runtimeEntries(thread.id).map((entry) => (entry.event === "active" ? "active" : entry.method));
+    await waitFor(() => seen().includes("thread/unsubscribe"), { timeoutMs: 6000 });
+    const order = seen();
+    assert.ok(order.indexOf("active") > 0, "the turn did start");
+    assert.ok(order.lastIndexOf("turn/interrupt") > order.indexOf("active"), "and was interrupted after that");
+    assert.ok(order.indexOf("thread/unsubscribe") > order.lastIndexOf("turn/interrupt"));
+  }));
+
+test("the turn of a subagent that starts while its parent is interrupted is interrupted too", (t) =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "late-subagent-turn" }, async () => {
+    const { client } = await brokerClient(repo(), t);
+    const { thread } = await client.request("thread/start", {});
+    await client.request("turn/start", { threadId: thread.id, input: [] });
+    await client.close();
+    const interrupted = () => runtimeEntries(thread.id).filter((entry) => entry.method === "turn/interrupt").map((entry) => entry.params.threadId);
+    await waitFor(() => interrupted().some((id) => id !== thread.id), { timeoutMs: 6000 });
+    assert.equal(interrupted()[0], thread.id);
+  }));
+
+test("ending a shared turn waits for one that is accepted but not active yet", (t) =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "late-activation" }, async () => {
+    const dir = repo();
+    const { client, session } = await brokerClient(dir, t);
+    const { thread } = await client.request("thread/start", {});
+    const { turn } = await client.request("turn/start", { threadId: thread.id, input: [] });
+    const outcome = await withEnv({ CODEX_COMPANION_APP_SERVER_ENDPOINT: session.endpoint }, () => endSharedTurn(dir, { threadId: thread.id, turnId: turn.id }));
+    assert.equal(outcome.ended, true);
+    assert.equal(outcome.interrupted, true, "a first refusal is no proof that the turn will not run");
+    await client.close();
+  }));
+
+test("ending a job's turn leaves the subagents of a newer turn on the same thread alone", (t) =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "subagent-slow" }, async () => {
+    const dir = repo();
+    const before = fake.entries().length;
+    const since = (test) => fake.entries().slice(before).filter(test).map((entry) => entry.threadId ?? entry.params.threadId);
+    const running = () => since((entry) => entry.event === "subagent-runs");
+    const over = () => since((entry) => entry.event === "subagent-over");
+    const { client, session } = await brokerClient(dir, t);
+    const { thread } = await client.request("thread/start", {});
+    const { turn: old } = await client.request("turn/start", { threadId: thread.id, input: [] });
+    await waitFor(() => running().length === 1);
+    // Interrupting a turn does not end the subagents it started. Then another job resumes the thread.
+    await client.request("turn/interrupt", { threadId: thread.id, turnId: old.id });
+    const { turn: live } = await client.request("turn/start", { threadId: thread.id, input: [] });
+    await waitFor(() => running().length === 2);
+    const [oldAgent, liveAgent] = running();
+    const end = (turnId) => withEnv({ CODEX_COMPANION_APP_SERVER_ENDPOINT: session.endpoint }, () => endSharedTurn(dir, { threadId: thread.id, turnId }));
+
+    assert.equal((await end(old.id)).ended, true);
+    assert.deepEqual(over(), [oldAgent], "only its own subagent is stopped");
+    assert.deepEqual(since((entry) => entry.method === "turn/interrupt" && entry.params.threadId === liveAgent), []);
+    assert.equal((await end(live.id)).ended, true);
+    assert.deepEqual(over(), [oldAgent, liveAgent]);
+  }));
+
+test("a subagent that a later turn resumes belongs to that turn", (t) =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "subagent-again" }, async () => {
+    const { client: first, session } = await brokerClient(repo(), t);
+    const { thread } = await first.request("thread/start", {});
+    const { turn: old } = await first.request("turn/start", { threadId: thread.id, input: [] });
+    const agents = () => runtimeEntries(thread.id).filter((entry) => entry.event === "subagent-runs").map((entry) => entry.threadId);
+    await waitFor(() => agents().length === 1);
+    // Its command is killed: the broker ends both turns and forgets them.
+    await first.close();
+    const released = () => runtimeEntries(thread.id).filter((entry) => entry.method === "thread/unsubscribe").map((entry) => entry.params.threadId);
+    await waitFor(() => released().includes(thread.id) && released().includes(agents()[0]), { timeoutMs: 6000 });
+
+    const second = await CodexAppServerClient.connect(process.cwd(), { brokerEndpoint: session.endpoint });
+    t.after(() => second.close().catch(() => {}));
+    await second.request("thread/resume", { threadId: thread.id });
+    const { turn: live } = await second.request("turn/start", { threadId: thread.id, input: [] });
+    await waitFor(() => agents().length === 2);
+    assert.equal(agents()[1], agents()[0], "the same subagent");
+    const open = async (turnId) => (await second.request("broker/subagentTurns", { threadId: thread.id, turnId })).turns.map((entry) => entry.threadId);
+    assert.deepEqual(await open(live.id), [agents()[0]], "a cancel of the later job covers it");
+    assert.deepEqual(await open(old.id), [], "and one of the earlier job leaves it alone");
+  }));
+
+test("only a runtime that does not know the question about subagents is taken to have none", async (t) => {
+  const answers = [
+    ["an older broker", { error: { code: -32600, message: "Invalid request: unknown variant `broker/subagentTurns`" } }, true],
+    ["no answer", null, false],
+    ["a busy one", { error: { code: -32001, message: "Shared Codex broker is busy." } }, false]
+  ];
+  await Promise.all(
+    answers.map(async ([label, answer, ended]) => {
+      const endpoint = createBrokerEndpoint(makeTempDir());
+      const broker = net.createServer((socket) => {
+        let buffer = "";
+        socket.on("error", () => {});
+        socket.on("data", (chunk) => {
+          buffer += chunk;
+          const lines = buffer.split("\n");
+          buffer = lines.pop() ?? "";
+          for (const { id, method } of lines.filter(Boolean).map((line) => JSON.parse(line))) {
+            const reply = method === "broker/subagentTurns" ? answer : { result: {} };
+            if (id !== undefined && reply) {
+              socket.write(`${JSON.stringify({ id, ...reply })}\n`);
+            }
+          }
+        });
+      });
+      await new Promise((resolve) => broker.listen(parseBrokerEndpoint(endpoint).path, () => resolve(undefined)));
+      t.after(() => broker.close());
+      const dir = repo();
+      saveBrokerSession(dir, { endpoint, pid: null });
+      const outcome = await endSharedTurn(dir, { threadId: "thr", turnId: "turn" }, { timeoutMs: 1500 });
+      assert.deepEqual([outcome.interrupted, outcome.ended], [true, ended], `${label}: ${outcome.detail}`);
+    })
+  );
+});
+
+test("ending a turn on a runtime that never answers is bounded, and leaves nothing open", async (t) => {
+  const dir = repo();
+  const endpoint = createBrokerEndpoint(makeTempDir());
+  const wedged = net.createServer({ allowHalfOpen: true }, () => {});
+  await new Promise((resolve) => wedged.listen(parseBrokerEndpoint(endpoint).path, () => resolve(undefined)));
+  t.after(() => wedged.close());
+  const source = `const { endSharedTurn } = await import(${JSON.stringify(pathToFileURL(path.join(path.dirname(SCRIPT), "lib", "codex.mjs")).href)});
+    console.log(JSON.stringify(await endSharedTurn(process.cwd(), { threadId: "thr", turnId: "turn" }, { timeoutMs: 500 })));`;
+  const started = Date.now();
+  // Its own process: it must be able to exit, with no socket left open.
+  const child = spawn(process.execPath, ["--input-type=module", "-e", source], {
+    cwd: dir,
+    env: { ...process.env, CODEX_COMPANION_APP_SERVER_ENDPOINT: endpoint },
+    stdio: ["ignore", "pipe", "inherit"]
+  });
+  t.after(() => child.kill("SIGKILL"));
+  let output = "";
+  child.stdout.on("data", (chunk) => (output += chunk));
+  const limit = setTimeout(() => child.kill("SIGKILL"), 15000);
+  const signal = await new Promise((resolve) => child.once("close", (_code, killedBy) => resolve(killedBy)));
+  clearTimeout(limit);
+  assert.equal(signal, null, "it exits by itself, far sooner than the two-minute RPC timeout");
+  assert.equal(JSON.parse(output).ended, false);
+  assert.equal(JSON.parse(output).timedOut, true);
+  assert.ok(Date.now() - started < 8000, "the answer comes within its own limits");
+});
+
+test("a turn that has ended is not interrupted when its client leaves", (t) =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "normal" }, async () => {
+    const { client } = await brokerClient(repo(), t);
+    const { thread } = await client.request("thread/start", {});
+    await client.request("turn/start", { threadId: thread.id, input: [] });
+    await client.close();
+    const calls = () => runtimeEntries(thread.id).map((entry) => entry.method);
+    await waitFor(() => calls().includes("thread/unsubscribe"), { timeoutMs: 5000 });
+    assert.equal(calls().includes("turn/interrupt"), false);
+  }));
+
+test("the next client gets no event of a turn whose client left", (t) =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "chatty-turn" }, async () => {
+    const { session, client: leaving } = await brokerClient(repo(), t);
+    const { thread: left } = await leaving.request("thread/start", {});
+    await leaving.request("turn/start", { threadId: left.id, input: [] });
+    const staying = await CodexAppServerClient.connect(process.cwd(), { brokerEndpoint: session.endpoint });
+    t.after(() => staying.close().catch(() => {}));
+    const seen = [];
+    staying.setNotificationHandler((message) => seen.push(message.params?.threadId ?? message.params?.thread?.id));
+    await leaving.close();
+    const own = await waitFor(() => staying.request("thread/start", {}).catch(() => null));
+    await staying.request("turn/start", { threadId: own.thread.id, input: [] });
+    await waitFor(() => seen.filter((threadId) => threadId === own.thread.id).length > 3);
+    assert.equal(seen.includes(left.id), false, "its events, the end of the turn included, reach nobody");
+  }));
+
+/** A live process that has nothing to do with this plugin's state, killed when the test ends. */
+async function startStranger(t, args = []) {
+  const child = spawn(process.execPath, ["-e", "process.stdout.write('ready\\n'); setInterval(() => {}, 1000)", "--", ...args], {
+    detached: true,
+    stdio: ["ignore", "pipe", "ignore"]
+  });
+  t.after(() => child.kill("SIGKILL"));
+  await new Promise((resolve) => child.stdout.once("data", resolve));
+  return child.pid;
+}
+
+// The broker's and a job's recorded pid can both belong to another program by the time the session
+// ends (upstream #743, #881).
+test("SessionEnd leaves unrelated live processes alone that got the broker's pid and a job's pid", async (t) => {
+  const dir = repo();
+  const wrongMarker = process.platform === "linux" ? "linux:1" : "ps-utc:Thu Jan  1 00:00:00 1970";
+  const [brokerPid, jobPid] = [await startStranger(t), await startStranger(t)];
+  saveBrokerSession(dir, { endpoint: createBrokerEndpoint(makeTempDir()), pid: brokerPid, pidMarker: wrongMarker });
+  upsertJob(dir, { id: "task-reused", status: "running", jobClass: "task", pid: jobPid, pidMarker: wrongMarker });
+
+  const ended = await runSessionEndHook(dir);
+
+  assert.equal(ended.status, 0, ended.stderr);
+  assert.equal(isProcessAlive(brokerPid), true, "the process that has the broker's pid still runs");
+  assert.equal(isProcessAlive(jobPid), true, "the process that has the job's pid still runs");
+  assert.equal(loadBrokerSession(dir), null, "the record of the broker that is gone is removed");
+});
+
+test("SessionEnd leaves another workspace's broker alone that got the pid of a broker recorded without a start marker", async (t) => {
+  const dir = repo();
+  // Every broker runs the same script, so the script's name does not say whose broker it is.
+  const otherBroker = await startStranger(t, ["app-server-broker.mjs", "serve", "--endpoint", createBrokerEndpoint(makeTempDir())]);
+  saveBrokerSession(dir, { endpoint: createBrokerEndpoint(makeTempDir()), pid: otherBroker, pidMarker: null });
+  const ended = await runSessionEndHook(dir);
+  assert.equal(ended.status, 0, ended.stderr);
+  assert.equal(isProcessAlive(otherBroker), true, "the other workspace's broker still runs");
+});
+
 // Regression (#543): the broker left broker.json behind when it exited by itself, so callers
 // probed (and SessionEnd tried to stop) a broker that no longer existed.
 test("a broker that exits on its own removes its broker.json", () =>
@@ -622,7 +923,7 @@ test("a fresh broker that ignores SIGTERM after missing readiness is killed, pro
   const stub = stubBroker({ ignoreTerm: true });
   killAfter(t, () => stub.starts().flatMap((start) => [start.pid, start.child]));
   const { captured, createBrokerEndpoint: endpointFactory } = capturingEndpoint();
-  const session = await ensureBrokerSession(dir, { env: process.env, scriptPath: stub.script, timeoutMs: 500, stopGraceMs: 300, createBrokerEndpoint: endpointFactory });
+  const session = await ensureBrokerSession(dir, { env: process.env, scriptPath: stub.script, timeoutMs: 1500, stopGraceMs: 300, createBrokerEndpoint: endpointFactory });
   assert.equal(session, null);
   const [start] = stub.starts();
   assert.ok(start, "the stub broker started");
@@ -639,7 +940,7 @@ test("a fresh broker that cannot be stopped is recorded, never stranded, and Ses
   const failingStop = async () => ({ stopped: false, reason: "simulated failure" });
   const session = await ensureBrokerSession(dir, { env: process.env, scriptPath: stub.script, timeoutMs: 500, stopBroker: failingStop });
   assert.equal(session, null);
-  const [start] = stub.starts();
+  const start = await waitFor(() => stub.starts()[0]);
   assert.equal(isProcessAlive(start.pid), true);
   const record = loadBrokerSession(dir);
   assert.equal(record?.pid, start.pid, "the live broker is recorded instead of forgotten");
@@ -669,12 +970,14 @@ test("a followup whose thread cannot be resumed continues on a fresh thread with
     return JSON.parse(result.stdout);
   };
   cli("delegate", "--ticket", "cont", "--role", "investigate", "Investigate the thing.");
-  const first = cli("wait", "cont", "--timeout-ms", "20000");
+  const limit = process.platform === "win32" ? "60000" : "20000"; // Processes start slowly there.
+  const first = cli("wait", "cont", "--timeout-ms", limit);
+  assert.ok(first.ticket, JSON.stringify(first));
   const firstThread = first.ticket.threadId;
   assert.ok(firstThread);
   const before = fake.entries().length;
   cli("followup", "cont", "Dig into the second hypothesis.");
-  const second = cli("wait", "cont", "--timeout-ms", "20000");
+  const second = cli("wait", "cont", "--timeout-ms", limit);
   assert.notEqual(second.ticket.threadId, firstThread, "a fresh thread took over");
   assert.equal(second.job.result.threadReset.previousThreadId, firstThread);
   const ticket = JSON.parse(fs.readFileSync(resolveTicketFile(dir, "cont"), "utf8"));

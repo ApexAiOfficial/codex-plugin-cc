@@ -9,6 +9,8 @@ import {
   getProcessStartMarker,
   isProcessAlive,
   listDescendantProcesses,
+  mayStillRun,
+  probeProcessIdentity,
   runCommand,
   stopListedProcesses,
   stopRecordedProcessTree,
@@ -90,6 +92,7 @@ test("a failed Windows taskkill is reported, not mistaken for a stopped process"
       terminateProcessTree(1234, {
         platform: "win32",
         env: {},
+        isAliveImpl: () => true,
         runCommandImpl: (command, args) => ({ command, args, status: 1, signal: null, stdout: "", stderr: "ERROR: Access is denied.", error: null })
       }),
     /Access is denied/
@@ -164,7 +167,8 @@ test("listDescendantProcesses finds children and grandchildren, each with a star
   assert.ok(childEntry, "and its own child too");
   assert.equal(childEntry.marker, getProcessStartMarker(childPid));
   assert.deepEqual(listDescendantProcesses(leader.pid).map((entry) => entry.pid), [childPid]);
-  assert.deepEqual(listDescendantProcesses(leader.pid, { platform: "win32" }), [], "Windows relies on taskkill /T");
+  const noPowerShell = () => ({ status: null, stdout: "", stderr: "", error: Object.assign(new Error("spawn ENOENT"), { code: "ENOENT" }) });
+  assert.equal(listDescendantProcesses(leader.pid, { platform: "win32", runCommandImpl: noPowerShell }), null, "unknown is not none");
   assert.deepEqual(listDescendantProcesses(0), []);
 });
 
@@ -179,10 +183,53 @@ test("listDescendantProcesses reads the whole table with start times from one ps
     };
   };
   assert.deepEqual(listDescendantProcesses(100, { platform: "darwin", runCommandImpl }), [
-    { pid: 200, marker: "ps:Fri Dec  4 15:10:06 2026" },
-    { pid: 300, marker: "ps:Fri Dec  4 15:10:07 2026" }
+    { pid: 200, marker: "ps-utc:Fri Dec  4 15:10:06 2026" },
+    { pid: 300, marker: "ps-utc:Fri Dec  4 15:10:07 2026" }
   ]);
   assert.deepEqual(calls, ["ps -A -o pid=,ppid=,lstart="]);
+});
+
+test("on Windows the processes under a process are found by parent pid and creation time", () => {
+  const table = ["100 1 5000", "200 100 6000", "300 200 7000", "400 100 4000", "500 1 6500"].join("\r\n");
+  const runCommandImpl = (command, args) => ({ command, args, status: 0, signal: null, stdout: table, stderr: "", error: null });
+  // 400 names 100 as its parent, but is older: an earlier process had that pid when 400 was started.
+  assert.deepEqual(listDescendantProcesses(100, { platform: "win32", runCommandImpl }), [
+    { pid: 200, marker: "created:6000" },
+    { pid: 300, marker: "created:7000" }
+  ]);
+  const identify = (createdMs) => probeProcessIdentity(process.pid, "created:6000", fakeWindows({ createdMs }).options);
+  assert.deepEqual([identify(6000), identify(6001), identify(null)], ["same", "different", "unknown"]);
+});
+
+// The real thing on every platform: what a process started is still found and stopped once that process
+// is gone, and only that.
+test("what a process started is listed while it runs, and stopped after it has gone", async (t) => {
+  const child = "process.stdout.write('ready\\n'); setInterval(() => {}, 1000)";
+  const parent = spawn(
+    process.execPath,
+    ["-e", `const c = require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(child)}], { detached: true, stdio: ["ignore", "pipe", "ignore"] });
+      c.stdout.once("data", () => process.stdout.write(String(c.pid) + "\\n")); setInterval(() => {}, 1000);`],
+    { detached: process.platform !== "win32", stdio: ["ignore", "pipe", "ignore"] }
+  );
+  const childPid = Number(await new Promise((resolve) => parent.stdout.once("data", (chunk) => resolve(String(chunk).trim()))));
+  t.after(() => {
+    for (const pid of [parent.pid, childPid]) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // Already gone.
+      }
+    }
+  });
+  const listed = listDescendantProcesses(parent.pid);
+  assert.ok(listed?.some(({ pid }) => pid === childPid), JSON.stringify(listed));
+  const exited = new Promise((resolve) => parent.once("exit", resolve));
+  parent.kill("SIGKILL");
+  await exited;
+  assert.equal(isProcessAlive(childPid), true, "it outlives its parent");
+  const { left } = await stopListedProcesses(listed);
+  assert.deepEqual(left, []);
+  assert.equal(mayStillRun(childPid, null), false);
 });
 
 test("a ps start time in the table is the marker getProcessStartMarker gives", { skip: process.platform === "win32" }, () => {
@@ -219,7 +266,7 @@ test("stopListedProcesses escalates to SIGKILL and never signals a different inc
     { pid: process.pid, marker: "not-this-incarnation" }
   ];
   const outcome = await stopListedProcesses(listed, { graceMs: 300, killImpl });
-  assert.deepEqual(outcome, { terminated: 1, killed: 1 });
+  assert.deepEqual(outcome, { terminated: 1, killed: 1, left: [], timedOut: false });
   assert.deepEqual(signals, [
     [stubborn.pid, "SIGTERM"],
     [stubborn.pid, "SIGKILL"]
@@ -250,4 +297,212 @@ test("runCommand keeps a caller's smaller maxBuffer and reports the overflow (up
   assert.equal(result.error?.code, "ENOBUFS");
   assert.match(result.error.message, /output exceeded the 65536 byte limit/);
   assert.throws(() => runCommandChecked(process.execPath, args, { shell: false, maxBuffer: 64 * 1024 }), /output exceeded the 65536 byte limit/);
+});
+
+// ------------------------------------------------------------------------------------------
+// Windows: identity from the creation time (upstream #743), and taskkill in any language
+// (upstream #219, #423, #525, #647, #708)
+
+/** Stands for powershell.exe and taskkill.exe; the pid itself is a real live one. */
+function fakeWindows({ createdMs = null, commandLine = "", taskkill = {} } = {}) {
+  const calls = [];
+  return {
+    calls,
+    options: {
+      platform: "win32",
+      env: {},
+      graceMs: 50,
+      runCommandImpl(command, args) {
+        calls.push([command, ...args].join(" "));
+        const base = { command, args, status: 0, signal: null, stdout: "", stderr: "", error: null };
+        if (command.includes("powershell")) {
+          return createdMs === null ? { ...base, status: 1 } : { ...base, stdout: `${createdMs}\r\n${commandLine}\r\n` };
+        }
+        return { ...base, ...taskkill };
+      },
+      killImpl() {
+        throw new Error("no signal is sent on Windows");
+      }
+    }
+  };
+}
+
+test("on Windows a recorded pid is identified by its creation time and command line", () => {
+  const seenAt = Date.now();
+  const marker = `seen:${seenAt}`;
+  const identify = (found, commandHint = null) => probeProcessIdentity(process.pid, marker, { ...fakeWindows(found).options, commandHint });
+  assert.equal(identify({ createdMs: seenAt - 5000, commandLine: "node worker --job-id task-1" }), "same");
+  assert.equal(identify({ createdMs: seenAt - 5000, commandLine: "node worker --job-id task-1" }, "--job-id task-1"), "same");
+  assert.equal(identify({ createdMs: seenAt + 60000, commandLine: "node worker --job-id task-1" }), "different", "created after it was recorded");
+  assert.equal(identify({ createdMs: seenAt - 5000, commandLine: "notepad.exe" }, "--job-id task-1"), "unknown");
+  assert.equal(identify({ createdMs: null }), "unknown", "PowerShell gave no answer");
+});
+
+test("on Windows a stranger that got the pid is never passed to taskkill", async () => {
+  const windows = fakeWindows({ createdMs: Date.now() + 60000 });
+  const outcome = await stopRecordedProcessTree(process.pid, `seen:${Date.now()}`, windows.options);
+  assert.deepEqual(outcome, { stopped: true, reason: "pid-reused" });
+  assert.equal(windows.calls.some((call) => call.includes("taskkill")), false);
+});
+
+test("taskkill's answer is read from its exit code, whatever language its message is in", () => {
+  const { options } = fakeWindows({ taskkill: { status: 128, stderr: "FEHLER: Der Prozess \"1234\" wurde nicht gefunden." } });
+  const outcome = terminateProcessTree(1234, options);
+  assert.equal(outcome.delivered, false);
+  assert.equal(outcome.method, "taskkill");
+});
+
+test("a taskkill that is refused is a failed stop, not an exception", async () => {
+  const { options } = fakeWindows({ createdMs: Date.now() - 5000, taskkill: { status: 1, stderr: "FEHLER: Zugriff verweigert" } });
+  const outcome = await stopRecordedProcessTree(process.pid, `seen:${Date.now()}`, options);
+  assert.equal(outcome.stopped, false);
+  assert.equal(outcome.reason, "kill-failed");
+  assert.match(outcome.error, /Zugriff verweigert/);
+});
+
+test("a taskkill that stopped the process but not all of its tree is reported as unfinished", async () => {
+  const { options } = fakeWindows({ createdMs: Date.now() - 5000, taskkill: { status: 255, stderr: "FEHLER: 4321" } });
+  const stop = (isAliveImpl) => stopRecordedProcessTree(process.pid, `seen:${Date.now()}`, { ...options, isAliveImpl });
+  // The message is localized, but it names the child, and that child still runs.
+  const survived = await stop((pid) => pid === 4321);
+  assert.equal(survived.stopped, false);
+  assert.equal(survived.reason, "children-running");
+  assert.deepEqual(survived.processes.map(({ pid, watchOnly }) => [pid, watchOnly]), [[4321, true]]);
+  // A child that ended by itself while its parent was stopped is reported the same way by taskkill.
+  assert.equal((await stop(() => false)).stopped, true);
+});
+
+test("a child that is already gone does not hide one that taskkill could not stop", async () => {
+  const stderr = [
+    "ERROR: The process with PID 4322 (child process of PID 1) could not be terminated.",
+    "Reason: There is no running instance of the task.",
+    "ERROR: The process with PID 4321 (child process of PID 1) could not be terminated.",
+    "Reason: Access is denied."
+  ].join("\r\n");
+  for (const status of [255, 128]) {
+    const { options } = fakeWindows({ createdMs: Date.now() - 5000, taskkill: { status, stderr } });
+    const outcome = await stopRecordedProcessTree(process.pid, `seen:${Date.now()}`, { ...options, isAliveImpl: (pid) => pid === 4321 });
+    assert.equal(outcome.reason, "children-running", `exit code ${status}`);
+    assert.deepEqual(outcome.processes.map(({ pid }) => pid), [4321]);
+  }
+});
+
+test("a partial taskkill that names no process leaves the rest unknown, not gone", async () => {
+  const { options } = fakeWindows({ createdMs: Date.now() - 5000, taskkill: { status: 255, stderr: "FEHLER" } });
+  const outcome = await stopRecordedProcessTree(process.pid, `seen:${Date.now()}`, { ...options, isAliveImpl: () => false });
+  assert.equal(outcome.stopped, false);
+  assert.equal(outcome.processes, null);
+});
+
+test("a process that is only watched is never signalled, and counts until it is gone", async () => {
+  const signals = [];
+  const outcome = await stopListedProcesses([{ pid: process.pid, marker: getProcessStartMarker(process.pid), watchOnly: true }], {
+    killImpl: (pid, signal) => signals.push([pid, signal])
+  });
+  assert.deepEqual(signals, []);
+  assert.deepEqual(outcome.left.map(({ pid }) => pid), [process.pid]);
+});
+
+test("a listed process that cannot be verified is left alone and counts as possibly running", { skip: process.platform === "win32" }, async () => {
+  const signals = [];
+  // No PowerShell here, so a Windows marker cannot be checked.
+  const outcome = await stopListedProcesses([{ pid: process.pid, marker: `seen:${Date.now()}` }], { killImpl: (pid, signal) => signals.push([pid, signal]) });
+  assert.deepEqual(signals, []);
+  assert.equal(outcome.left.length, 1);
+});
+
+test("past the caller's deadline a Windows process is not looked up, and stays unknown", () => {
+  const { options, calls } = fakeWindows({ createdMs: Date.now() - 5000 });
+  const marker = `seen:${Date.now()}`;
+  assert.equal(probeProcessIdentity(process.pid, marker, { ...options, deadline: Date.now() + 100 }), "unknown");
+  assert.deepEqual(calls, []);
+  assert.equal(probeProcessIdentity(process.pid, marker, { ...options, deadline: Date.now() + 5000 }), "same");
+});
+
+test("a Windows look-up waits out a slow first PowerShell start, but never past the caller's deadline", () => {
+  const timeoutFor = (extra) => {
+    let timeout = 0;
+    const runCommandImpl = (command, args, given) => {
+      timeout = given.timeout;
+      return { command, args, status: 0, signal: null, stdout: "", stderr: "", error: null };
+    };
+    probeProcessIdentity(process.pid, `seen:${Date.now()}`, { platform: "win32", runCommandImpl, ...extra });
+    return timeout;
+  };
+  assert.equal(timeoutFor({}), 10000);
+  const limited = timeoutFor({ deadline: Date.now() + 3000 });
+  assert.ok(limited > 2000 && limited <= 3000, `${limited} ms`);
+});
+
+test("without its tree a process is stopped alone, on Windows and elsewhere", () => {
+  const windows = fakeWindows();
+  terminateProcessTree(1234, { ...windows.options, tree: false });
+  assert.deepEqual(windows.calls, ["taskkill.exe /F /PID 1234"]);
+  const signals = [];
+  terminateProcessTree(1234, { platform: "linux", tree: false, killImpl: (pid, signal) => signals.push([pid, signal]) });
+  assert.deepEqual(signals, [[1234, "SIGTERM"]]);
+});
+
+test("a process that leads no group is signalled itself, and pid 1 never as a group", () => {
+  const signalled = (pid) => {
+    const targets = [];
+    const outcome = terminateProcessTree(pid, {
+      platform: "linux",
+      killImpl(target) {
+        targets.push(target);
+        if (target < 0) {
+          throw Object.assign(new Error("kill ESRCH"), { code: "ESRCH" });
+        }
+      }
+    });
+    assert.equal(outcome.delivered, true);
+    return targets;
+  };
+  assert.deepEqual(signalled(1234), [-1234, 1234]);
+  // kill(-1) reaches every process of the user, or of the container.
+  assert.deepEqual(signalled(1), [1]);
+});
+
+// macOS: `ps` prints the start time in the time zone and language of whoever asks.
+test("a macOS start marker does not depend on the caller's time zone or language", () => {
+  const environments = [];
+  const runCommandImpl = (command, args, options) => {
+    environments.push([options.env?.TZ, options.env?.LC_ALL]);
+    return { command, args, status: 0, signal: null, stdout: "Fri Dec  4 15:10:06 2026\n", stderr: "", error: null };
+  };
+  const marker = getProcessStartMarker(process.pid, { platform: "darwin", runCommandImpl });
+  assert.equal(marker, "ps-utc:Fri Dec  4 15:10:06 2026");
+  assert.equal(probeProcessIdentity(process.pid, marker, { platform: "darwin", runCommandImpl }), "same");
+  assert.equal(probeProcessIdentity(process.pid, "ps-utc:Fri Dec  4 09:00:00 2026", { platform: "darwin", runCommandImpl }), "different");
+  assert.ok(environments.every(([zone, language]) => zone === "UTC" && language === "C"));
+});
+
+test("a macOS marker from an older version is confirmed when it matches and never read as another process", () => {
+  const runCommandImpl = (command, args) => ({ command, args, status: 0, signal: null, stdout: "Fri Dec  4 15:10:06 2026\n", stderr: "", error: null });
+  const identify = (marker) => probeProcessIdentity(process.pid, marker, { platform: "darwin", runCommandImpl });
+  assert.equal(identify("ps:Fri Dec  4 15:10:06 2026"), "same");
+  assert.equal(identify("ps:Fri Dec  4 10:10:06 2026"), "unknown", "possibly the same moment in another time zone");
+});
+
+// The real thing on every platform, Windows and macOS included (CI runs this file on both).
+test("a live process is recognized by its marker, stopped, and then known to be gone", async (t) => {
+  const child = spawn(process.execPath, ["-e", "process.stdout.write('ready\\n'); setInterval(() => {}, 1000)", "--", "--job-id", "task-real"], {
+    detached: process.platform !== "win32",
+    stdio: ["ignore", "pipe", "ignore"]
+  });
+  t.after(() => child.kill("SIGKILL"));
+  const marker = getProcessStartMarker(child.pid);
+  await new Promise((resolve) => child.stdout.once("data", resolve));
+  assert.ok(marker);
+  assert.equal(probeProcessIdentity(child.pid, marker, { commandHint: "--job-id task-real" }), "same");
+  const stranger = process.platform === "win32" ? `seen:${Date.now() - 3600000}` : process.platform === "linux" ? "linux:1" : "ps-utc:Thu Jan  1 00:00:00 1970";
+  assert.equal(probeProcessIdentity(child.pid, stranger), "different");
+  assert.deepEqual(await stopRecordedProcessTree(child.pid, stranger), { stopped: true, reason: "pid-reused" });
+  assert.equal(isProcessAlive(child.pid), true, "a process that is not the recorded one is left alone");
+  const exited = new Promise((resolve) => child.once("exit", resolve));
+  const outcome = await stopRecordedProcessTree(child.pid, marker, { commandHint: "--job-id task-real" });
+  assert.equal(outcome.stopped, true, JSON.stringify(outcome));
+  await exited;
+  assert.equal(mayStillRun(child.pid, null), false);
+  assert.equal(probeProcessIdentity(child.pid, marker), "gone");
 });

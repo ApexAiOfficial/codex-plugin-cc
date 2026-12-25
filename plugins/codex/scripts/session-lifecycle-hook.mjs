@@ -10,6 +10,7 @@ import { writeFileAtomic } from "./lib/locking.mjs";
 import { stopRecordedProcessTree } from "./lib/process.mjs";
 import { BROKER_ENDPOINT_ENV } from "./lib/app-server.mjs";
 import {
+  brokerCommandHint,
   clearBrokerSessionFile,
   clearBrokerUses,
   listBrokerUseStateFiles,
@@ -109,14 +110,18 @@ function handleSessionStart(input) {
   }
 }
 
+// Claude Code kills the hook after 5 s (hooks.json).
+const SESSION_END_BUDGET_MS = 4500;
+
 async function handleSessionEnd(input) {
+  const deadline = Date.now() + SESSION_END_BUDGET_MS;
   const cwd = input.cwd || process.cwd();
   const ownStateFile = resolveBrokerStateFile(cwd);
   // This directory's broker, and every other workspace's broker this session used: a session that
   // worked in a worktree or a second repository ends here, not there (upstream #543, #380).
   const stateFiles = new Set([ownStateFile, ...listBrokerUseStateFiles(input.session_id)]);
   // Settled, not all: one unreadable or unstoppable broker must not cut short the others' stops.
-  const outcomes = await Promise.allSettled([...stateFiles].map((stateFile) => endBroker(stateFile, stateFile === ownStateFile)));
+  const outcomes = await Promise.allSettled([...stateFiles].map((stateFile) => endBroker(stateFile, stateFile === ownStateFile, deadline)));
   for (const outcome of outcomes) {
     if (outcome.status === "rejected") {
       const reason = outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason);
@@ -127,7 +132,7 @@ async function handleSessionEnd(input) {
   pruneBrokerUses();
 }
 
-async function endBroker(stateFile, useEnvFallback) {
+async function endBroker(stateFile, useEnvFallback, deadline) {
   const brokerSession =
     loadBrokerSessionFile(stateFile) ??
     (useEnvFallback && process.env[BROKER_ENDPOINT_ENV]
@@ -173,13 +178,17 @@ async function endBroker(stateFile, useEnvFallback) {
     sessionDir,
     pid,
     // A broker that accepted broker/shutdown exits by itself: give it a moment, then stop it (and
-    // its app-server) only if the pid is still that broker. All of this fits the hook's 5 s.
+    // its app-server) only if the pid is still that broker. On Windows that check is a PowerShell
+    // query, which can take seconds: when no time is left for it, the broker is left alone, keeps its
+    // record, and exits by itself once idle.
     stop: (target) =>
       stopRecordedProcessTree(target, pidMarker, {
-        commandHint: "app-server-broker.mjs",
+        commandHint: brokerCommandHint(brokerSession),
         waitFirstMs: shutdownAccepted ? 1000 : 0,
         graceMs: 1500,
-        killWaitMs: 500
+        killWaitMs: 500,
+        descendantGraceMs: 200,
+        deadline
       })
   });
   if (!teardown.removed) {

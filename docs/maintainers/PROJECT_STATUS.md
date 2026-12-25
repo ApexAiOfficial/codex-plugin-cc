@@ -20,8 +20,9 @@ Fork additions, each a separate module (paths under `plugins/codex/`):
 | `scripts/lib/locking.mjs` | Cross-process file lock (stale-holder recovery, re-entrant) and atomic write-and-rename |
 | `scripts/lib/state.mjs` (rewritten internals) | Locked read-modify-write of the job index, job files, and tickets; corruption quarantine and rebuild; pruning that never drops active or open-ticket jobs |
 | `scripts/lib/tracked-jobs.mjs` (extended) | Detached worker launch, pid + start-marker identity, heartbeats, reconciliation of dead workers (`worker-lost`) |
+| `scripts/lib/job-cancel.mjs` | Cancel: records the request, interrupts the turn, waits for the job's own end, stops what is left (verified processes only), and says "cancelled" only once that is proven |
 | `scripts/lib/tickets.mjs` | Durable ticket records (one ticket = one persistent Codex thread) |
-| `scripts/lib/ticket-commands.mjs` | `delegate`, `followup`, `steer`, `wait`, `tickets`, `show`, `verify`, `integrate`, `close`, `preflight`, `watch`, the worker-side turn runner, graceful cancel, and hook helpers |
+| `scripts/lib/ticket-commands.mjs` | `delegate`, `followup`, `steer`, `wait`, `tickets`, `show`, `verify`, `integrate`, `close`, `preflight`, `watch`, the worker-side turn runner, and hook helpers |
 | `scripts/lib/work-package.mjs`, `prompts/work-*.md`, `schemas/work-report.schema.json` | Role-specific prompt contract, blocker protocol, structured final report, failure classification |
 | `scripts/lib/evidence.mjs` | Working-tree snapshots via a temporary index, tree diffs, ownership globs, verification claim cross-checks |
 | `scripts/lib/worktree.mjs` | Ticket worktrees from a snapshot of the lead's current state, per-file three-way integration, safe removal |
@@ -46,7 +47,7 @@ Per-repository state lives under `$CLAUDE_PLUGIN_DATA/state/<repo-slug>-<hash>/`
 - `verify` runs acceptance commands outside the sandbox and records the result; `followup` attaches the failing output automatically.
 - Worktree isolation: the base is a snapshot of the lead's dirty tree, dependency dirs are symlinked, integration is a per-file three-way merge that is atomic on conflict and never touches the index, and cleanup refuses paths outside the worktrees root and never follows symlinks.
 - Scratch worktrees for investigate/review tickets: writable, disposable, never integrated.
-- Mid-flight steering and graceful cancel (interrupt through the worker, then an identity-checked kill).
+- Mid-flight steering and graceful cancel (interrupt through the worker, then an identity-checked kill; "cancelled" only once the end is proven, `scripts/lib/job-cancel.mjs`).
 - Completion signaling in three layers: plugin monitor, then a background `wait`, then a Stop-hook nudge. Compaction resilience comes from the SessionStart ledger.
 - Sandbox preflight measured against the real sandbox, with host-vs-sandbox differences reported.
 - Concurrent ticket cap (default 3, `setup --max-parallel`) and ownership-overlap warnings at dispatch.

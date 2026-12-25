@@ -55,10 +55,10 @@ To try the fork without replacing an installed upstream plugin, run `claude --pl
 Add the marketplace in Claude Code, pinned to a release:
 
 ```bash
-/plugin marketplace add ApexAiOfficial/codex-plugin-cc#v1.1.4
+/plugin marketplace add ApexAiOfficial/codex-plugin-cc#v1.1.5
 ```
 
-Without `#v1.1.4` the marketplace follows the repository's default branch, which carries unreleased changes. To change releases later, or go back, see [Upgrade or roll back](#upgrade-or-roll-back).
+Without `#v1.1.5` the marketplace follows the repository's default branch, which carries unreleased changes. To change releases later, or go back, see [Upgrade or roll back](#upgrade-or-roll-back).
 
 If upstream's plugin (`codex@openai-codex`) is installed, read [Moving from upstream](#moving-from-upstream) first.
 
@@ -274,13 +274,21 @@ Examples:
 
 ### `/codex:cancel`
 
-Cancels an active background Codex job.
+Cancels an active Codex job.
+
+It asks Codex to end the turn and those of its subagents, stops what is left of the job, and says "Cancelled" only once that has really ended.
+If the end cannot be confirmed (for example, because a process cannot be verified as the job's own), it says "Not cancelled yet" with the reason, leaves that process alone, and keeps the request open so you can run the command again. If that process has gone by then but what it had started is not known, the job is closed as failed, not as cancelled.
+The answer names the process and how to look at it. If it is not the job's work, `/codex:cancel <job-id> --close-record` closes the job as failed. That stops nothing.
+`/codex:status` shows such an open request. If the job's own process is gone by then, the job is listed as failed. A ticket can be cancelled again by its name, and takes no follow-up until then.
+
+A review or task that runs in the foreground ends with its command: if the command is stopped, its Codex turn is interrupted too. The job is then listed as failed (phase `interrupted`). `/codex:rescue --resume` goes on with a task in the same Codex session; a review has to be run again. Use `--background` for work that should go on.
 
 Examples:
 
 ```bash
 /codex:cancel
 /codex:cancel task-abc123
+/codex:cancel task-abc123 --close-record
 ```
 
 ### `/codex:setup`

@@ -224,12 +224,12 @@ test("jobs whose worker died are reconciled as worker-lost instead of running fo
 });
 
 test("process identity rejects a recycled pid", async () => {
-  const { getProcessStartMarker, isSameProcess, terminateRecordedProcessTree } = await import("../plugins/codex/scripts/lib/process.mjs");
+  const { getProcessStartMarker, isSameProcess, stopRecordedProcessTree } = await import("../plugins/codex/scripts/lib/process.mjs");
   const marker = getProcessStartMarker(process.pid);
   assert.equal(isSameProcess(process.pid, marker), true);
   if (marker) {
     assert.equal(isSameProcess(process.pid, `${marker}-different`), false);
-    assert.equal(terminateRecordedProcessTree(process.pid, `${marker}-different`).attempted, false);
+    assert.deepEqual(await stopRecordedProcessTree(process.pid, `${marker}-different`), { stopped: true, reason: "pid-reused" });
   }
 });
 
@@ -837,7 +837,9 @@ test("a notification claim lapses when the watcher that made it is gone", async 
   const env = { ...ctx.env, CODEX_COMPANION_SESSION_ID: "sess-lapse" };
   companionJson(["delegate", "--ticket", "stale", "Work.\nFAKE_WRITE src/s.js 1"], { cwd: ctx.repo, env });
   companionJson(["delegate", "--ticket", "held", "Work.\nFAKE_WRITE src/h.js 1"], { cwd: ctx.repo, env });
-  await waitFor(() => ["stale", "held"].every((id) => readJobFor(ctx.repo, id).status === "completed"));
+  // The job ends a moment before its ticket names it as the last one. Two workers at once can take
+  // more than 15 s on a busy machine.
+  await waitFor(() => ["stale", "held"].every((id) => readTicketRecord(ctx.repo, id).lastJobId && readJobFor(ctx.repo, id).status === "completed"), { timeoutMs: 60000 });
   const dead = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
   await new Promise((resolve) => dead.on("exit", resolve));
   const claim = (id, pending) => {
@@ -901,12 +903,12 @@ test("a lock whose owner is alive is never broken on age alone", async (t) => {
 });
 
 test("unverifiable process identity fails closed for kills and open for liveness", async (t) => {
-  const { probeProcessIdentity, terminateRecordedProcessTree } = await import("../plugins/codex/scripts/lib/process.mjs");
+  const { probeProcessIdentity, stopRecordedProcessTree } = await import("../plugins/codex/scripts/lib/process.mjs");
   const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", "codex-probe-hint"], { stdio: "ignore" });
   t.after(() => child.kill("SIGKILL"));
   await waitFor(() => fs.existsSync(`/proc/${child.pid}`) || process.platform !== "linux");
   assert.equal(probeProcessIdentity(child.pid, null), "unknown");
-  assert.equal(terminateRecordedProcessTree(child.pid, null).attempted, false);
+  assert.deepEqual(await stopRecordedProcessTree(child.pid, null), { stopped: false, reason: "identity-unknown" });
   assert.equal(probeProcessIdentity(child.pid, null, { commandHint: "some-other-worker" }), process.platform === "linux" ? "different" : probeProcessIdentity(child.pid, null, { commandHint: "some-other-worker" }));
   if (process.platform === "linux") {
     assert.equal(probeProcessIdentity(child.pid, null, { commandHint: "codex-probe-hint" }), "same");

@@ -4,7 +4,7 @@ import fs from "node:fs";
 
 import { buildCapacityView } from "./capacity.mjs";
 import { getSessionRuntimeStatus } from "./codex.mjs";
-import { getConfig, listJobs, readJobFile, resolveJobFile } from "./state.mjs";
+import { ACTIVE_JOB_STATUSES, getConfig, listJobs, readJobFile, resolveJobFile } from "./state.mjs";
 import { listTickets } from "./tickets.mjs";
 import { reconcileActiveJobs, SESSION_ID_ENV } from "./tracked-jobs.mjs";
 import { resolveWorkspaceRoot } from "./workspace.mjs";
@@ -192,27 +192,30 @@ export function readStoredJob(workspaceRoot, jobId) {
   return readJobFile(jobFile);
 }
 
-/** The job a reference names among `jobs` matching `predicate`, or null; throws only when ambiguous. */
-function findJobByReference(jobs, reference, predicate = () => true) {
-  const filtered = jobs.filter(predicate);
+/**
+ * The job a reference (an id or a unique prefix) names, or the first one without a reference; null
+ * when there is none, and an error when it is ambiguous. Looked up among all jobs, whatever their
+ * status: otherwise a prefix could silently mean another job than the one the user sees (#639).
+ */
+function findJobByReference(jobs, reference) {
   if (!reference) {
-    return filtered[0] ?? null;
+    return jobs[0] ?? null;
   }
 
-  const exact = filtered.find((job) => job.id === reference);
+  const exact = jobs.find((job) => job.id === reference);
   if (exact) {
     return exact;
   }
 
-  const prefixMatches = filtered.filter((job) => job.id.startsWith(reference));
+  const prefixMatches = jobs.filter((job) => job.id.startsWith(reference));
   if (prefixMatches.length > 1) {
     throw new Error(`Job reference "${reference}" is ambiguous. Use a longer job id.`);
   }
   return prefixMatches[0] ?? null;
 }
 
-function matchJobReference(jobs, reference, predicate = () => true) {
-  const found = findJobByReference(jobs, reference, predicate);
+function matchJobReference(jobs, reference) {
+  const found = findJobByReference(jobs, reference);
   if (!found && reference) {
     throw new Error(`No job found for "${reference}". Run /codex:status to list known jobs.`);
   }
@@ -293,25 +296,13 @@ export function resolveResultJob(cwd, reference) {
   // A job whose worker died reads as failed, not as running forever (#540).
   reconcileActiveJobs(workspaceRoot);
   const jobs = sortJobsNewestFirst(reference ? listJobs(workspaceRoot) : filterJobsForCurrentSession(listJobs(workspaceRoot)));
-  // Look among finished jobs first, then active ones: a reference to a running job must reach the
-  // "still running" answer instead of failing the finished-only lookup with "No job found" (#540).
-  const selected = findJobByReference(
-    jobs,
-    reference,
-    (job) => job.status === "completed" || job.status === "failed" || job.status === "cancelled"
-  );
-
+  const isActive = (job) => ACTIVE_JOB_STATUSES.has(job.status);
+  const selected = reference ? matchJobReference(jobs, reference) : (jobs.find((job) => !isActive(job)) ?? jobs[0]);
+  if (selected && isActive(selected)) {
+    throw new Error(`Job ${selected.id} is still ${selected.status}. Check /codex:status and try again once it finishes.`);
+  }
   if (selected) {
     return { workspaceRoot, job: selected };
-  }
-
-  const active = findJobByReference(jobs, reference, (job) => job.status === "queued" || job.status === "running");
-  if (active) {
-    throw new Error(`Job ${active.id} is still ${active.status}. Check /codex:status and try again once it finishes.`);
-  }
-
-  if (reference) {
-    throw new Error(`No job found for "${reference}". Run /codex:status to list known jobs.`);
   }
 
   throw new Error("No finished Codex jobs found for this repository yet.");
@@ -320,16 +311,12 @@ export function resolveResultJob(cwd, reference) {
 export function resolveCancelableJob(cwd, reference, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   const jobs = sortJobsNewestFirst(listJobs(workspaceRoot));
-  const activeJobs = jobs.filter((job) => job.status === "queued" || job.status === "running");
-
   if (reference) {
-    const selected = matchJobReference(activeJobs, reference);
-    if (!selected) {
-      throw new Error(`No active job found for "${reference}".`);
-    }
-    return { workspaceRoot, job: selected };
+    // A finished job is returned too: cancel then says what became of it.
+    return { workspaceRoot, job: matchJobReference(jobs, reference) };
   }
 
+  const activeJobs = jobs.filter((job) => ACTIVE_JOB_STATUSES.has(job.status));
   const sessionScopedActiveJobs = filterJobsForCurrentSession(activeJobs, options);
 
   if (sessionScopedActiveJobs.length === 1) {

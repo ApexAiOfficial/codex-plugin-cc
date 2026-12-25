@@ -20,7 +20,7 @@ import { ensureGitRepository } from "./git.mjs";
 import { withFileLock } from "./locking.mjs";
 import { fetchModelCatalog, loadModelCatalog, renderModelCatalog, validateModelChoice } from "./models.mjs";
 import { pinCapacityThread, unpinCapacityThreads } from "./capacity.mjs";
-import { getProcessStartMarker, probeProcessIdentity, terminateRecordedProcessTree } from "./process.mjs";
+import { getProcessStartMarker, probeProcessIdentity } from "./process.mjs";
 import {
   ACTIVE_JOB_STATUSES,
   generateJobId,
@@ -79,14 +79,14 @@ import {
   renderTicketDetail,
   renderTicketList,
   renderTurnCard,
-  renderVerification
+  renderVerification,
+  turnOutcome
 } from "./ticket-render.mjs";
 
 const DEFAULT_MAX_PARALLEL_TICKETS = 3;
 const DEFAULT_ACCEPTANCE_TIMEOUT_MS = 20 * 60 * 1000;
 const TRACE_OUTPUT_LIMIT = 16000;
 const VERIFY_OUTPUT_LIMIT = 6000;
-const GRACEFUL_CANCEL_TIMEOUT_MS = 10000;
 
 // ---------------------------------------------------------------------------------------------
 // Shared helpers
@@ -233,18 +233,27 @@ function markJob(workspaceRoot, jobId, field) {
 // ---------------------------------------------------------------------------------------------
 // Ticket lifecycle
 
+function turnEnding(job) {
+  const payload = job.result ?? null;
+  const unconfirmed = job.failureKind === "cancel-unconfirmed";
+  return {
+    outcome: turnOutcome(job, payload) ?? "error",
+    summary: (unconfirmed && job.errorMessage) || payload?.report?.summary || shorten(firstLine(payload?.rawOutput), 200) || job.errorMessage || null
+  };
+}
+
 function finalizeTicketTurn(workspaceRoot, ticketId, job) {
   return updateTicket(workspaceRoot, ticketId, (ticket) => {
     if (ticket.activeJobId !== job.id) {
       return;
     }
     const payload = job.result ?? null;
-    const outcome = payload?.outcome ?? (job.status === "cancelled" ? "cancelled" : job.failureKind ?? "error");
+    const { outcome, summary } = turnEnding(job);
     ticket.state = "needs-review";
     ticket.activeJobId = null;
     ticket.lastJobId = job.id;
     ticket.lastOutcome = outcome;
-    ticket.lastSummary = payload?.report?.summary || shorten(firstLine(payload?.rawOutput), 200) || job.errorMessage || null;
+    ticket.lastSummary = summary;
     if (payload?.threadReset) {
       ticket.threadHistory = [...(ticket.threadHistory ?? []), { ...payload.threadReset, replacedBy: payload.threadId ?? null, turn: payload.turn }];
     }
@@ -287,6 +296,14 @@ export function syncTicket(workspaceRoot, ticket) {
   return finalizeTicketTurn(workspaceRoot, ticket.id, job);
 }
 
+/** While the cancel of a ticket's last turn is open, that turn may still write; nothing may build on it. */
+function assertNoOpenCancel(workspaceRoot, ticket) {
+  const problem = ticket.lastJobId ? readStoredJob(workspaceRoot, ticket.lastJobId)?.cancelProblem : null;
+  if (problem) {
+    throw new Error(`The last turn of ${ticket.id} may still be running: ${problem.detail}. Run \`cancel ${ticket.id}\` again first.`);
+  }
+}
+
 /** Serialize operations that change a ticket's workspace (followup, integrate, close). */
 function withTicketOperationLock(workspaceRoot, ticketId, fn) {
   return withFileLock(path.join(resolveTicketsDir(workspaceRoot), `${ticketId}.op.lock`), fn);
@@ -324,6 +341,7 @@ function launchTicketTurn(workspaceRoot, ticketId, { feedback = null, attachVeri
       if (current.state === "running" || current.activeJobId) {
         throw new Error(`Ticket ${ticketId} already has a running turn. Redirect it with \`steer ${ticketId} "…"\` or wait for it.`);
       }
+      assertNoOpenCancel(workspaceRoot, current);
     }
     const base = create ?? current;
     const turn = (base.turns?.length ?? 0) + 1;
@@ -1085,6 +1103,7 @@ function integrateTicket(workspaceRoot, ticket, options, ctx) {
   if (!fs.existsSync(ticket.workdir)) {
     throw new Error(`The worktree for ${ticket.id} no longer exists at ${ticket.workdir}.`);
   }
+  assertNoOpenCancel(workspaceRoot, ticket);
   const headNow = readHead(workspaceRoot);
   const result = integrateWorktree({
     repoRoot: workspaceRoot,
@@ -1135,6 +1154,7 @@ function closeTicket(workspaceRoot, ticket, options) {
     }
     const purged = Boolean(ticket.worktree && !ticket.worktree.removedAt);
     if (purged) {
+      assertNoOpenCancel(workspaceRoot, ticket);
       removeTicketWorktree({ repoRoot: workspaceRoot, worktree: ticket.worktree, ticketId: ticket.id, worktreesRoot });
       updateTicket(workspaceRoot, ticket.id, (record) => {
         record.worktree.removedAt = nowIso();
@@ -1164,6 +1184,7 @@ function closeTicket(workspaceRoot, ticket, options) {
   }
   const removeWorktree = Boolean(ticket.worktree && !ticket.worktree.removedAt && ((decision === "accepted" && !options["keep-worktree"]) || options.purge));
   if (removeWorktree) {
+    assertNoOpenCancel(workspaceRoot, ticket);
     removeTicketWorktree({ repoRoot: workspaceRoot, worktree: ticket.worktree, ticketId: ticket.id, worktreesRoot });
   }
   unpinCapacityThreads([ticket.threadId, ...(ticket.threadHistory ?? []).map((entry) => entry.previousThreadId)]);
@@ -1304,47 +1325,32 @@ export function resolveTicketJob(workspaceRoot, reference) {
   if (!ticket) {
     return null;
   }
-  return syncTicket(workspaceRoot, ticket).activeJobId ?? null;
+  const { activeJobId, lastJobId } = syncTicket(workspaceRoot, ticket);
+  // Without a running turn its last job is meant: a cancel that is still open there can be repeated.
+  return activeJobId ?? lastJobId ?? null;
 }
 
-/**
- * Stop a control-channel worker cleanly: interrupt the live turn through the worker so partial
- * evidence is recorded, then terminate the verified process tree only if it does not exit.
- */
-export async function cancelControlledJob(workspaceRoot, job, { timeoutMs = GRACEFUL_CANCEL_TIMEOUT_MS } = {}) {
-  const messageId = sendControlMessage(workspaceRoot, job.id, { type: "interrupt" });
-  const isActive = () => ACTIVE_JOB_STATUSES.has(readStoredJob(workspaceRoot, job.id)?.status);
-  const ack = await waitForControlAck(workspaceRoot, job.id, messageId, { timeoutMs, isJobActive: isActive });
-  const deadline = Date.now() + timeoutMs;
-  while (isActive() && Date.now() < deadline) {
-    await sleep(200);
+/** Bring a ticket's own record in line after its job was cancelled. */
+export function syncCancelledTicket(workspaceRoot, ticketId) {
+  const ticket = ticketId ? readTicket(workspaceRoot, ticketId) : null;
+  const current = ticket && syncTicket(workspaceRoot, ticket);
+  const job = current?.lastJobId && !current.activeJobId ? readStoredJob(workspaceRoot, current.lastJobId) : null;
+  if (!job || turnEnding(job).outcome === current.lastOutcome) {
+    return;
   }
-  let terminated = null;
-  if (isActive()) {
-    const stored = readStoredJob(workspaceRoot, job.id) ?? job;
-    terminated = terminateRecordedProcessTree(stored.pid ?? Number.NaN, stored.pidMarker ?? null, { commandHint: stored.pidCommandHint ?? null });
-    withStateLock(workspaceRoot, () => {
-      const current = readStoredJob(workspaceRoot, job.id) ?? stored;
-      if (ACTIVE_JOB_STATUSES.has(current.status)) {
-        const completedAt = nowIso();
-        writeJobFile(workspaceRoot, job.id, { ...current, status: "cancelled", phase: "cancelled", pid: null, completedAt, errorMessage: "Cancelled by user." });
-        upsertJob(workspaceRoot, { id: job.id, status: "cancelled", phase: "cancelled", pid: null, completedAt, errorMessage: "Cancelled by user." });
-      }
-    });
-  }
-  appendLogLine(job.logFile, "Cancelled by user.");
-  if (job.ticketId) {
-    const ticket = readTicket(workspaceRoot, job.ticketId);
-    if (ticket) {
-      syncTicket(workspaceRoot, ticket);
+  // The ticket had taken the turn as unconfirmed or lost; this cancel has settled it.
+  updateTicket(workspaceRoot, ticketId, (fresh) => {
+    if (fresh.lastJobId !== job.id || fresh.activeJobId) {
+      return;
     }
-  }
-  return {
-    turnInterruptAttempted: true,
-    turnInterrupted: ack?.status === "delivered",
-    interruptDetail: ack?.detail ?? null,
-    forcedTermination: Boolean(terminated?.delivered)
-  };
+    const { outcome, summary } = turnEnding(job);
+    fresh.lastOutcome = outcome;
+    fresh.lastSummary = summary;
+    const turn = fresh.turns.find((entry) => entry.jobId === job.id);
+    if (turn) {
+      turn.outcome = outcome;
+    }
+  });
 }
 
 /** Finished ticket turns from this session that nothing has surfaced to Claude yet. */

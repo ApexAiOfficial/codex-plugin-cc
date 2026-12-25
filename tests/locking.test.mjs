@@ -153,3 +153,14 @@ test("an unreadable marker for a live recovery-gate holder is not treated as rec
     fs.readFileSync = readFileSync;
   }
 });
+
+// The Windows marker is the time a process was seen, not a value that reads the same twice; compared
+// as text it would make every lock on Windows look abandoned.
+test("a live holder's lock with a Windows marker is never taken for abandoned", async () => {
+  const { withFileLock } = await import("../plugins/codex/scripts/lib/locking.mjs");
+  const lockPath = path.join(makeTempDir(), "state.lock");
+  const holder = JSON.stringify({ pid: process.ppid, marker: "seen:1", token: "held", acquiredAt: new Date(0).toISOString() });
+  fs.writeFileSync(lockPath, holder);
+  assert.throws(() => withFileLock(lockPath, () => assert.fail("the lock was stolen"), { timeoutMs: 300 }), /lock/i);
+  assert.equal(fs.readFileSync(lockPath, "utf8"), holder);
+});

@@ -47,7 +47,7 @@ import { readJsonFile } from "./fs.mjs";
 import { BROKER_BUSY_RPC_CODE, BROKER_ENDPOINT_ENV, CodexAppServerClient, resolveCodexBinary } from "./app-server.mjs";
 import { loadBrokerSession } from "./broker-lifecycle.mjs";
 import { requestAccountRateLimits, settleAccountRead } from "./capacity.mjs";
-import { binaryAvailable } from "./process.mjs";
+import { binaryAvailable, getProcessStartMarker } from "./process.mjs";
 
 const SERVICE_NAME = "claude_code_codex_plugin";
 const TASK_THREAD_PREFIX = "Codex Companion Task";
@@ -1110,46 +1110,146 @@ export async function getCodexAuthStatus(cwd, options = {}) {
   }
 }
 
-export async function interruptAppServerTurn(cwd, { threadId, turnId }) {
-  if (!threadId || !turnId) {
-    return {
-      attempted: false,
-      interrupted: false,
-      transport: null,
-      detail: "missing threadId or turnId"
-    };
-  }
+// Codex's answers that say a turn is not running on the app-server that was asked: for good (the
+// thread is gone, or already on another turn), or only so far (see END_TURN_SETTLE_MS).
+const TURN_OVER = /expected active turn id|thread not (?:found|loaded)/i;
+const TURN_NOT_ACTIVE = /no active turn/i;
+const BROKER_GONE_CODES = new Set(["ENOENT", "ECONNREFUSED"]);
+// How a broker of an older version answers a question it does not know: it passes it on to Codex, which
+// refuses it ("Invalid request: unknown variant", or "method not found").
+const UNKNOWN_METHOD_CODES = new Set([-32600, -32601]);
+const END_TURN_POLL_MS = 200;
+// Codex answers turn/start before the turn is active, and refuses to interrupt it in between. So
+// "not active" is proof only once it has held this long.
+const END_TURN_SETTLE_MS = 1000;
+// The broker waits as long for the first turn of a subagent nobody owns any more.
+const SUBAGENT_TURN_WAIT_MS = 2000;
 
-  const availability = getCodexAvailability(cwd);
-  if (!availability.available) {
-    return {
-      attempted: false,
-      interrupted: false,
-      transport: null,
-      detail: availability.detail
-    };
-  }
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/**
+ * End one turn through the broker, or see that it is over. Without a turn id (the job stopped before
+ * Codex answered) the thread's own status is the proof.
+ */
+async function endTurn(client, { threadId, turnId }, deadline) {
+  let detail = "no answer";
+  let inactiveSince = null;
+  while (Date.now() < deadline) {
+    const options = { timeoutMs: Math.max(1, deadline - Date.now()) };
+    let inactive = false;
+    try {
+      if (turnId) {
+        await client.request("turn/interrupt", { threadId, turnId }, options);
+        return { ended: true, interrupted: true, detail: `Interrupted ${turnId} on ${threadId}.` };
+      }
+      const { thread } = await client.request("thread/read", { threadId }, options);
+      inactive = thread?.status?.type !== "active";
+      detail = `thread ${threadId} is ${inactive ? "not" : "still"} active`;
+    } catch (error) {
+      detail = error instanceof Error ? error.message : String(error);
+      if (TURN_OVER.test(detail)) {
+        return { ended: true, interrupted: false, detail };
+      }
+      inactive = TURN_NOT_ACTIVE.test(detail);
+      if (!inactive && error?.rpcCode !== BROKER_BUSY_RPC_CODE) {
+        return { ended: false, interrupted: false, detail };
+      }
+    }
+    inactiveSince = inactive ? (inactiveSince ?? Date.now()) : null;
+    if (inactive && Date.now() - inactiveSince >= END_TURN_SETTLE_MS) {
+      return { ended: true, interrupted: false, detail };
+    }
+    await sleep(END_TURN_POLL_MS);
+  }
+  return { ended: false, interrupted: false, detail };
+}
+
+/**
+ * End the turns of the subagents under a turn: interrupting it does not end those it started. Subagents
+ * of another turn on the same thread belong to another job (one that resumed it) and are left alone.
+ * Returns why one of them may still run, or null once none does. A subagent that is there but has no
+ * turn yet is waited for, a moment only.
+ */
+async function endSubagentTurns(client, { threadId, turnId }, deadline) {
+  const over = new Set();
+  const turnsExpectedUntil = Date.now() + SUBAGENT_TURN_WAIT_MS;
+  let detail = "no answer about its subagents";
+  while (Date.now() < deadline) {
+    let turns;
+    try {
+      ({ turns } = await client.request("broker/subagentTurns", { threadId, turnId }, { timeoutMs: Math.max(1, deadline - Date.now()) }));
+    } catch (error) {
+      if (UNKNOWN_METHOD_CODES.has(error?.rpcCode)) {
+        return null; // A broker of an older version keeps no such list.
+      }
+      detail = error instanceof Error ? error.message : String(error);
+      if (error?.rpcCode !== BROKER_BUSY_RPC_CODE) {
+        return detail;
+      }
+      await sleep(END_TURN_POLL_MS);
+      continue;
+    }
+    const open = (turns ?? []).filter((turn) => !over.has(`${turn.threadId} ${turn.turnId}`));
+    if (open.length === 0) {
+      return null;
+    }
+    const outcomes = await Promise.all(open.filter((turn) => turn.turnId).map(async (turn) => ({ turn, ...(await endTurn(client, turn, deadline)) })));
+    for (const { turn, ended, detail: reason } of outcomes) {
+      if (!ended) {
+        return `subagent turn ${turn.turnId}: ${reason}`;
+      }
+      over.add(`${turn.threadId} ${turn.turnId}`);
+    }
+    if (outcomes.length === 0 && Date.now() >= turnsExpectedUntil) {
+      return null;
+    }
+    detail = `subagent thread ${open[0].threadId} has not started its turn yet`;
+    await sleep(END_TURN_POLL_MS);
+  }
+  return detail;
+}
+
+/**
+ * End a job's turn on the workspace's shared broker, and those of its subagents. `interrupted` says
+ * that this call ended the job's own turn, `ended` that none of them is running any more: Codex answers
+ * turn/interrupt only after the turn has ended, and refuses it when no such turn is active. Bounded by
+ * `timeoutMs`, connecting included; `timedOut` says that this limit ended the wait.
+ */
+export async function endSharedTurn(cwd, { threadId = null, turnId = null }, { timeoutMs = 8000 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  const outcome = (ended, interrupted, detail) => ({
+    attempted: Boolean(threadId),
+    ended,
+    interrupted,
+    detail,
+    // A timer can fire a moment early.
+    timedOut: !ended && Date.now() >= deadline - 50
+  });
+  const brokerEndpoint = process.env[BROKER_ENDPOINT_ENV] ?? loadBrokerSession(cwd)?.endpoint ?? null;
+  if (!threadId || !brokerEndpoint) {
+    return { ...outcome(true, false, threadId ? "no shared Codex runtime is running" : "no Codex thread was started"), attempted: false };
+  }
   let client = null;
   try {
-    client = await CodexAppServerClient.connect(cwd, { reuseExistingBroker: true });
-    await client.request("turn/interrupt", { threadId, turnId });
-    return {
-      attempted: true,
-      interrupted: true,
-      transport: client.transport,
-      detail: `Interrupted ${turnId} on ${threadId}.`
-    };
+    client = await CodexAppServerClient.connect(cwd, { brokerEndpoint, connectTimeoutMs: timeoutMs });
+    const own = await endTurn(client, { threadId, turnId }, deadline);
+    if (!own.ended) {
+      return outcome(false, false, own.detail);
+    }
+    const open = await endSubagentTurns(client, { threadId, turnId }, deadline);
+    return open ? outcome(false, own.interrupted, open) : outcome(true, own.interrupted, own.detail);
   } catch (error) {
-    return {
-      attempted: true,
-      interrupted: false,
-      transport: client?.transport ?? null,
-      detail: error instanceof Error ? error.message : String(error)
-    };
+    // A broker that is gone took its app-server, and so the turn, with it.
+    return outcome(BROKER_GONE_CODES.has(error?.code), false, error instanceof Error ? error.message : String(error));
   } finally {
     await client?.close().catch(() => {});
   }
+}
+
+/** Tell the job which app-server runs it: its own (which cancel must see end), or the shared one. */
+function reportAppServer(onProgress, client) {
+  const pid = client.transport === "direct" ? (client.proc?.pid ?? null) : null;
+  onProgress?.({ message: "", appServer: { pid, marker: getProcessStartMarker(pid) } });
 }
 
 export async function runAppServerReview(cwd, options = {}) {
@@ -1159,6 +1259,7 @@ export async function runAppServerReview(cwd, options = {}) {
   }
 
   return withAppServer(cwd, async (client) => {
+    reportAppServer(options.onProgress, client);
     emitProgress(options.onProgress, "Starting Codex review thread.", "starting");
     const thread = await startThread(client, cwd, {
       model: options.model,
@@ -1257,6 +1358,7 @@ export async function runAppServerTurn(cwd, options = {}) {
   }
 
   return withAppServer(cwd, async (client) => {
+    reportAppServer(options.onProgress, client);
     let threadId;
     let threadResponse;
 

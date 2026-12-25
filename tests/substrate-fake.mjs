@@ -78,7 +78,9 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       const id = "thr_" + process.pid + "_" + nextThread++;
       threads.set(id, { status: "idle", turns: [] });
       send({ id: message.id, result: { thread: thread(id), model: "fake", sandbox: { type: "readOnly", networkAccess: false } } });
-      return send({ method: "thread/started", params: { thread: thread(id) } });
+      const started = () => send({ method: "thread/started", params: { thread: thread(id) } });
+      // "late-thread-started": the announcement arrives after the answer, when another client may be asking.
+      return MODE === "late-thread-started" ? void setTimeout(started, 300) : started();
     }
     case "thread/resume": {
       if (MODE === "resume-unsupported") {
@@ -104,14 +106,74 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       const record = threads.get(p.threadId) || { status: "notLoaded", turns: [] };
       return send({ id: message.id, result: { thread: thread(p.threadId, { status: { type: record.status }, turns: p.includeTurns ? record.turns : [] }) } });
     }
+    case "turn/interrupt": {
+      // As Codex 0.157.1 does: the answer comes once the turn has ended, and a turn that is not
+      // running is an error.
+      const record = threads.get(p.threadId);
+      if (!record) return send({ id: message.id, error: { code: -32600, message: "thread not found: " + p.threadId } });
+      if (record.status !== "active") return send({ id: message.id, error: { code: -32600, message: "no active turn to interrupt" } });
+      if (record.turnId && p.turnId !== record.turnId) {
+        return send({ id: message.id, error: { code: -32600, message: "expected active turn id " + p.turnId + " but found " + record.turnId } });
+      }
+      if (MODE === "interrupt-fails") return send({ id: message.id, error: { code: -32603, message: "internal error" } });
+      if (record.child && MODE === "subagent-refuses" && !fs.existsSync(LOG + ".allow")) {
+        return send({ id: message.id, error: { code: -32603, message: "subagent will not stop" } });
+      }
+      if (record.child && MODE === "subagent-slow") {
+        // Codex answers once the turn has ended, and this one takes its time.
+        return void setTimeout(() => {
+          record.status = "idle";
+          log({ event: "subagent-over", threadId: p.threadId });
+          send({ method: "turn/completed", params: { threadId: p.threadId, turn: turn(p.turnId, "interrupted") } });
+          send({ id: message.id, result: {} });
+        }, 1500);
+      }
+      if (MODE === "late-subagent-turn" && !record.child) {
+        // A subagent whose thread, and then its turn, start while the parent is being interrupted.
+        const child = "thr_" + process.pid + "_" + nextThread++;
+        const childTurn = "turn_" + nextTurn++;
+        threads.set(child, { status: "idle", turns: [], child: true });
+        send({ method: "thread/started", params: { thread: thread(child, { parentThreadId: p.threadId }) } });
+        setTimeout(() => { threads.get(child).status = "active"; log({ event: "active", threadId: child }); send({ method: "turn/started", params: { threadId: child, turn: turn(childTurn) } }); }, 300);
+      }
+      record.status = "idle";
+      clearInterval(record.chatter);
+      record.turns.push(turn(p.turnId, "interrupted"));
+      send({ method: "turn/completed", params: { threadId: p.threadId, turn: turn(p.turnId, "interrupted") } });
+      return send({ id: message.id, result: {} });
+    }
     case "turn/start": {
       const threadId = p.threadId;
       const turnId = "turn_" + nextTurn++;
       const record = threads.get(threadId) || { status: "idle", turns: [] };
+      record.turnId = turnId;
       threads.set(threadId, record);
+      if (MODE === "late-activation") {
+        // The turn is answered first and runs a moment later; until then it cannot be interrupted.
+        send({ id: message.id, result: { turn: turn(turnId) } });
+        setTimeout(() => { record.status = "active"; log({ event: "active", turnId }); send({ method: "turn/started", params: { threadId, turn: turn(turnId) } }); }, 500);
+        return;
+      }
       record.status = "active";
+      if (MODE === "slow-turn-start") {
+        // The turn runs, but its answer arrives late: its client may have left by then.
+        setTimeout(() => send({ id: message.id, result: { turn: turn(turnId) } }), 600);
+        return;
+      }
       send({ id: message.id, result: { turn: turn(turnId) } });
       send({ method: "turn/started", params: { threadId, turn: turn(turnId) } });
+      if (MODE === "subagent-slow" || MODE === "subagent-refuses" || MODE === "subagent-again") {
+        // A subagent with a turn of its own; both run until they are interrupted. "again": each turn of
+        // the parent resumes the same subagent, which is announced again.
+        const child = (MODE === "subagent-again" && record.helper) || "thr_" + process.pid + "_" + nextThread++;
+        record.helper = child;
+        const childTurn = "turn_" + nextTurn++;
+        threads.set(child, { status: "active", turns: [], child: true });
+        send({ method: "thread/started", params: { thread: thread(child, { parentThreadId: threadId }) } });
+        send({ method: "turn/started", params: { threadId: child, turn: turn(childTurn) } });
+        log({ event: "subagent-runs", threadId: child });
+        return;
+      }
       if (MODE === "subagent" || MODE === "subagent-late") {
         const child = "thr_" + process.pid + "_" + nextThread++;
         threads.set(child, { status: "idle", turns: [] });
@@ -150,7 +212,12 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
         setTimeout(() => process.exit(3), 150);
         return;
       }
-      if (MODE === "hang-turn") {
+      if (["hang-turn", "interrupt-fails", "late-subagent-turn", "late-thread-started"].includes(MODE)) {
+        return;
+      }
+      if (MODE === "chatty-turn") {
+        // Runs until it is interrupted, and keeps sending events for its thread.
+        record.chatter = setInterval(() => send({ method: "item/started", params: { threadId, turnId, item: { type: "reasoning", id: "r" + turnId } } }), 40);
         return;
       }
       if (MODE === "telemetry") {
@@ -179,9 +246,10 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
   }
   return {
     logPath,
+    // Whole lines only: the last one may still be being written.
     entries: () =>
       fs.existsSync(logPath)
-        ? fs.readFileSync(logPath, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line))
+        ? fs.readFileSync(logPath, "utf8").split("\n").slice(0, -1).filter(Boolean).map((line) => JSON.parse(line))
         : []
   };
 }

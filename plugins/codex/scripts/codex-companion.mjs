@@ -15,7 +15,6 @@ import {
     getCodexAvailability,
     getSessionRuntimeStatus,
     importExternalAgentSession,
-    interruptAppServerTurn,
     parseStructuredOutput,
     readOutputSchema,
     runAppServerReview,
@@ -27,9 +26,10 @@ import { resolveClaudeSessionPath } from "./lib/claude-session-transfer.mjs";
 import { readStdinIfPiped } from "./lib/fs.mjs";
 import { collectDoctorReport, renderDoctorReport } from "./lib/doctor.mjs";
 import { collectReviewContext, ensureGitRepository, resolveReviewTarget } from "./lib/git.mjs";
-import { binaryAvailable, terminateRecordedProcessTree } from "./lib/process.mjs";
+import { cancelJob, closeJobRecord } from "./lib/job-cancel.mjs";
+import { binaryAvailable } from "./lib/process.mjs";
 import { createJobController } from "./lib/control-channel.mjs";
-import { cancelControlledJob, resolveTicketJob, runTicketWorker, TICKET_COMMANDS } from "./lib/ticket-commands.mjs";
+import { resolveTicketJob, runTicketWorker, syncCancelledTicket, TICKET_COMMANDS } from "./lib/ticket-commands.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
 import {
   generateJobId,
@@ -92,7 +92,7 @@ function printUsage() {
       "  node scripts/codex-companion.mjs transfer [--source <claude-jsonl>] [--json]",
       "  node scripts/codex-companion.mjs status [job-id] [--all] [--json]",
       "  node scripts/codex-companion.mjs result [job-id] [--json]",
-      "  node scripts/codex-companion.mjs cancel [job-id|ticket] [--json]",
+      "  node scripts/codex-companion.mjs cancel [job-id|ticket] [--close-record] [--json]",
       "  node scripts/codex-companion.mjs doctor [--json] [--cwd <path>]",
       "",
       "Delegated engineering tickets (durable, one Codex thread per ticket):",
@@ -379,6 +379,8 @@ async function waitForSingleJobSnapshot(cwd, reference, options = {}) {
 async function resolveLatestTrackedTaskThread(cwd, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   const sessionId = getCurrentClaudeSessionId();
+  // A task whose worker died must not block resuming its thread (#222).
+  reconcileActiveJobs(workspaceRoot);
   const jobs = sortJobsNewestFirst(listJobs(workspaceRoot)).filter((job) => job.id !== options.excludeJobId);
   const visibleJobs = filterJobsForCurrentClaudeSession(jobs);
   const activeTask = visibleJobs.find(
@@ -1018,6 +1020,7 @@ function handleTaskResumeCandidate(argv) {
   const cwd = resolveCommandCwd(options);
   const workspaceRoot = resolveCommandWorkspace(options);
   const sessionId = getCurrentClaudeSessionId();
+  reconcileActiveJobs(workspaceRoot);
   const jobs = filterJobsForCurrentClaudeSession(sortJobsNewestFirst(listJobs(workspaceRoot)));
   const candidate = findLatestResumableTaskJob(jobs);
 
@@ -1047,85 +1050,46 @@ function handleTaskResumeCandidate(argv) {
 async function handleCancel(argv) {
   const { options, positionals } = parseCommandInput(argv, {
     valueOptions: ["cwd"],
-    booleanOptions: ["json"]
+    booleanOptions: ["json", "close-record"]
   });
 
   const cwd = resolveCommandCwd(options);
   const rawReference = positionals[0] ?? "";
-  const ticketJobId = rawReference ? resolveTicketJob(resolveWorkspaceRoot(cwd), rawReference) : null;
-  const reference = ticketJobId ?? rawReference;
-  reconcileActiveJobs(resolveWorkspaceRoot(cwd));
-  const { workspaceRoot, job } = resolveCancelableJob(cwd, reference, { env: process.env });
-  const existing = readStoredJob(workspaceRoot, job.id) ?? {};
-
-  if (existing.control || job.control) {
-    const outcome = await cancelControlledJob(workspaceRoot, { ...job, ...existing });
-    const nextJob = { ...job, status: "cancelled" };
-    const payload = {
-      jobId: job.id,
-      ticketId: existing.ticketId ?? null,
-      status: "cancelled",
-      title: job.title,
-      ...outcome
-    };
-    outputCommandResult(payload, renderCancelReport(nextJob), options.json);
-    return;
+  const closeRecord = Boolean(options["close-record"]);
+  if (closeRecord && !rawReference) {
+    throw new Error("--close-record needs the job id.");
   }
-
-  const threadId = existing.threadId ?? job.threadId ?? null;
-  const turnId = existing.turnId ?? job.turnId ?? null;
-
-  const interrupt = await interruptAppServerTurn(cwd, { threadId, turnId });
-  if (interrupt.attempted) {
-    appendLogLine(
-      job.logFile,
-      interrupt.interrupted
-        ? `Requested Codex turn interrupt for ${turnId} on ${threadId}.`
-        : `Codex turn interrupt failed${interrupt.detail ? `: ${interrupt.detail}` : "."}`
-    );
+  const root = resolveWorkspaceRoot(cwd);
+  const ticketJobId = rawReference ? resolveTicketJob(root, rawReference) : null;
+  if (!rawReference) {
+    // Without an id, only a job that is really still active is meant.
+    reconcileActiveJobs(root);
   }
-
-  const termination = terminateRecordedProcessTree(job.pid ?? Number.NaN, existing.pidMarker ?? job.pidMarker ?? null, {
-    commandHint: existing.pidCommandHint ?? job.pidCommandHint ?? null
-  });
-  if (!termination.attempted && termination.reason?.startsWith("identity-")) {
-    appendLogLine(job.logFile, `Did not signal pid ${job.pid}: its identity could not be verified (${termination.reason}).`);
-  }
-  appendLogLine(job.logFile, "Cancelled by user.");
-
-  const completedAt = nowIso();
-  const nextJob = {
-    ...job,
-    status: "cancelled",
-    phase: "cancelled",
-    pid: null,
-    completedAt,
-    errorMessage: "Cancelled by user."
-  };
-
-  writeJobFile(workspaceRoot, job.id, {
-    ...existing,
-    ...nextJob,
-    cancelledAt: completedAt
-  });
-  upsertJob(workspaceRoot, {
-    id: job.id,
-    status: "cancelled",
-    phase: "cancelled",
-    pid: null,
-    errorMessage: "Cancelled by user.",
-    completedAt
-  });
+  const { workspaceRoot, job } = resolveCancelableJob(cwd, ticketJobId ?? rawReference, { env: process.env });
+  const outcome = closeRecord ? closeJobRecord(workspaceRoot, job.id) : await cancelJob(cwd, workspaceRoot, job.id);
+  syncCancelledTicket(workspaceRoot, outcome.job.ticketId);
 
   const payload = {
     jobId: job.id,
-    status: "cancelled",
-    title: job.title,
-    turnInterruptAttempted: interrupt.attempted,
-    turnInterrupted: interrupt.interrupted
+    ...(outcome.job.ticketId ? { ticketId: outcome.job.ticketId } : {}),
+    status: outcome.job.status,
+    confirmed: outcome.confirmed,
+    title: outcome.job.title,
+    ...(closeRecord
+      ? { recordClosed: Boolean(outcome.recordClosed) }
+      : {
+          turnInterruptAttempted: outcome.attempted,
+          turnInterrupted: outcome.interrupted,
+          interruptDetail: outcome.detail,
+          forcedTermination: outcome.forced,
+          waitedMs: outcome.waitedMs
+        }),
+    ...(outcome.confirmed ? {} : { reason: outcome.reason, pid: outcome.pid, timedOut: Boolean(outcome.timedOut) })
   };
-
-  outputCommandResult(payload, renderCancelReport(nextJob), options.json);
+  outputCommandResult(payload, renderCancelReport(outcome), options.json);
+  if (!outcome.confirmed || outcome.alreadyFinished) {
+    process.exitCode = 1;
+  }
 }
 
 async function main() {
