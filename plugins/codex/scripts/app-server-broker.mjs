@@ -305,7 +305,9 @@ async function main() {
       // A subagent belongs to its parent's owners only, never to whichever client happens to be
       // streaming when it starts; a top-level thread belongs to the socket receiving the stream.
       const owners = parentThreadId ? [...(threadOwners.get(parentThreadId) ?? [])] : target ? [target] : [];
-      if (parentThreadId && !parentThreads.has(threadId)) {
+      // Announced again after its turns were forgotten, a subagent was resumed by the parent's present turn.
+      const known = activeTurns.has(threadId) || endedTurns.has(threadId) || subagentsBeforeTurn.has(threadId);
+      if (parentThreadId && !(parentThreads.has(threadId) && known)) {
         const parentTurnId = activeTurns.get(parentThreadId)?.turnId ?? endedTurns.get(parentThreadId) ?? null;
         parentThreads.set(threadId, { threadId: parentThreadId, turnId: parentTurnId });
         // Its first turn can be announced before the thread itself is.

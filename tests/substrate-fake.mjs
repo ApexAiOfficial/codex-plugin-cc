@@ -160,9 +160,11 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       }
       send({ id: message.id, result: { turn: turn(turnId) } });
       send({ method: "turn/started", params: { threadId, turn: turn(turnId) } });
-      if (MODE === "subagent-slow" || MODE === "subagent-refuses") {
-        // A subagent with a turn of its own; both run until they are interrupted.
-        const child = "thr_" + process.pid + "_" + nextThread++;
+      if (MODE === "subagent-slow" || MODE === "subagent-refuses" || MODE === "subagent-again") {
+        // A subagent with a turn of its own; both run until they are interrupted. "again": each turn of
+        // the parent resumes the same subagent, which is announced again.
+        const child = (MODE === "subagent-again" && record.helper) || "thr_" + process.pid + "_" + nextThread++;
+        record.helper = child;
         const childTurn = "turn_" + nextTurn++;
         threads.set(child, { status: "active", turns: [], child: true });
         send({ method: "thread/started", params: { thread: thread(child, { parentThreadId: threadId }) } });

@@ -270,6 +270,25 @@ function endStatus(stored, status) {
   return stored?.status === "cancelled" || (stored?.cancelRequestedAt && status === "failed") ? "cancelled" : status;
 }
 
+/**
+ * The fields of a job that ended by itself. If a cancel of it was cut short, what that cancel had listed
+ * is still unchecked: the job is not called cancelled then, and the request stays open.
+ */
+function ownEndFields(stored, status) {
+  const ended = endStatus(stored, status);
+  const problem = stored?.cancelProblem;
+  if (ended === "cancelled" && !cancelUnderWay(stored) && (problem?.processes?.length > 0 || problem?.unlisted?.length > 0)) {
+    return {
+      ...finishedJobFields("failed"),
+      cancelling: null,
+      cancelProblem: problem,
+      failureKind: "cancel-unconfirmed",
+      errorMessage: `Its command has ended, but the cancel is not confirmed: ${problem.detail}. /codex:cancel ${stored.id} checks again.`
+    };
+  }
+  return finishedJobFields(ended);
+}
+
 export async function runTrackedJob(job, runner, options = {}) {
   const runningRecord = {
     ...job,
@@ -296,16 +315,16 @@ export async function runTrackedJob(job, runner, options = {}) {
     withStateLock(job.workspaceRoot, () => {
       const stored = readStoredJobOrNull(job.workspaceRoot, job.id);
       // A cancel that already landed wins over a late completion write.
-      const status = endStatus(stored, execution.statusOverride ?? completionStatus);
-      const finished = finishedJobFields(status);
+      const finished = ownEndFields(stored, execution.statusOverride ?? completionStatus);
       const base = { ...runningRecord, ...(stored ?? {}) };
-      const errorMessage = status === "failed" ? execution.errorMessage ?? base.errorMessage ?? null : base.errorMessage ?? null;
+      const errorMessage = finished.errorMessage ?? (finished.status === "failed" ? execution.errorMessage ?? base.errorMessage ?? null : base.errorMessage ?? null);
+      const failureKind = finished.failureKind ?? execution.failureKind ?? null;
       writeJobFile(job.workspaceRoot, job.id, {
         ...base,
         ...finished,
         threadId: execution.threadId ?? base.threadId ?? null,
         turnId: execution.turnId ?? base.turnId ?? null,
-        failureKind: execution.failureKind ?? null,
+        failureKind,
         errorMessage,
         result: execution.payload,
         rendered: execution.rendered
@@ -316,7 +335,7 @@ export async function runTrackedJob(job, runner, options = {}) {
         threadId: execution.threadId ?? null,
         turnId: execution.turnId ?? null,
         summary: execution.summary,
-        failureKind: execution.failureKind ?? null,
+        failureKind,
         errorMessage
       });
     });
@@ -326,17 +345,15 @@ export async function runTrackedJob(job, runner, options = {}) {
     const errorMessage = error instanceof Error ? error.message : String(error);
     withStateLock(job.workspaceRoot, () => {
       const existing = readStoredJobOrNull(job.workspaceRoot, job.id) ?? runningRecord;
-      const finished = finishedJobFields(endStatus(existing, "failed"));
+      const finished = { errorMessage: existing.errorMessage ?? errorMessage, ...ownEndFields(existing, "failed") };
       writeJobFile(job.workspaceRoot, job.id, {
         ...existing,
         ...finished,
-        errorMessage: existing.errorMessage ?? errorMessage,
         logFile: options.logFile ?? job.logFile ?? existing.logFile ?? null
       });
       upsertJob(job.workspaceRoot, {
         id: job.id,
-        ...finished,
-        errorMessage: existing.errorMessage ?? errorMessage
+        ...finished
       });
     });
     throw error;

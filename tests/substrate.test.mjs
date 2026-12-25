@@ -624,6 +624,29 @@ test("ending a job's turn leaves the subagents of a newer turn on the same threa
     assert.deepEqual(over(), [oldAgent, liveAgent]);
   }));
 
+test("a subagent that a later turn resumes belongs to that turn", (t) =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "subagent-again" }, async () => {
+    const { client: first, session } = await brokerClient(repo(), t);
+    const { thread } = await first.request("thread/start", {});
+    const { turn: old } = await first.request("turn/start", { threadId: thread.id, input: [] });
+    const agents = () => runtimeEntries(thread.id).filter((entry) => entry.event === "subagent-runs").map((entry) => entry.threadId);
+    await waitFor(() => agents().length === 1);
+    // Its command is killed: the broker ends both turns and forgets them.
+    await first.close();
+    const released = () => runtimeEntries(thread.id).filter((entry) => entry.method === "thread/unsubscribe").map((entry) => entry.params.threadId);
+    await waitFor(() => released().includes(thread.id) && released().includes(agents()[0]), { timeoutMs: 6000 });
+
+    const second = await CodexAppServerClient.connect(process.cwd(), { brokerEndpoint: session.endpoint });
+    t.after(() => second.close().catch(() => {}));
+    await second.request("thread/resume", { threadId: thread.id });
+    const { turn: live } = await second.request("turn/start", { threadId: thread.id, input: [] });
+    await waitFor(() => agents().length === 2);
+    assert.equal(agents()[1], agents()[0], "the same subagent");
+    const open = async (turnId) => (await second.request("broker/subagentTurns", { threadId: thread.id, turnId })).turns.map((entry) => entry.threadId);
+    assert.deepEqual(await open(live.id), [agents()[0]], "a cancel of the later job covers it");
+    assert.deepEqual(await open(old.id), [], "and one of the earlier job leaves it alone");
+  }));
+
 test("only a runtime that does not know the question about subagents is taken to have none", async (t) => {
   const answers = [
     ["an older broker", { error: { code: -32600, message: "Invalid request: unknown variant `broker/subagentTurns`" } }, true],

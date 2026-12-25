@@ -13,7 +13,7 @@ import { createBrokerEndpoint, parseBrokerEndpoint } from "../plugins/codex/scri
 import { loadBrokerSession, sendBrokerShutdown } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
 import { getProcessStartMarker, mayStillRun } from "../plugins/codex/scripts/lib/process.mjs";
 import { listJobs, resolveStateDir, resolveTicketFile, upsertJob, writeJobFile } from "../plugins/codex/scripts/lib/state.mjs";
-import { finishedJobFields, reconcileActiveJobs, writeQueuedJob } from "../plugins/codex/scripts/lib/tracked-jobs.mjs";
+import { finishedJobFields, reconcileActiveJobs, runTrackedJob, writeQueuedJob } from "../plugins/codex/scripts/lib/tracked-jobs.mjs";
 
 const SCRIPTS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "plugins", "codex", "scripts");
 const SCRIPT = path.join(SCRIPTS, "codex-companion.mjs");
@@ -629,6 +629,32 @@ test("a worker that ends by itself during a cancel is not taken as proof for wha
     const job = readJob(dir, "task-own-end");
     assert.deepEqual([job.status, job.cancelProblem?.reason], denied ? ["failed", "children-running"] : ["cancelled", undefined]);
   }
+});
+
+test("a worker's own end does not settle a cancel that was cut short", unixOnly, async (t) => {
+  const dir = repo();
+  const child = await startProcess(t, IDLE);
+  const canceller = await deadProcess();
+  for (const [id, end] of [["task-ends", async () => ({ exitStatus: 1, statusOverride: "cancelled", payload: {}, rendered: "" })], ["task-throws", () => Promise.reject(new Error("interrupted"))]]) {
+    await runTrackedJob({ id, workspaceRoot: dir, title: "Codex Task", jobClass: "task", control: true }, async () => {
+      const cut = {
+        ...readJob(dir, id),
+        cancelRequestedAt: new Date().toISOString(),
+        cancelling: { pid: canceller.pid, at: new Date().toISOString() },
+        cancelProblem: { reason: "interrupted", detail: "the cancel was cut short", processes: [{ pid: child.pid, marker: child.marker }], unlisted: [] }
+      };
+      writeJobFile(dir, id, cut);
+      upsertJob(dir, cut);
+      return end();
+    }).catch((error) => assert.equal(error.message, "interrupted"));
+    const job = readJob(dir, id);
+    assert.deepEqual([job.status, job.failureKind], ["failed", "cancel-unconfirmed"], "not cancelled while what it listed may run");
+    assert.match(job.errorMessage, /the cancel was cut short/);
+    assert.equal(job.cancelProblem.processes[0].pid, child.pid);
+  }
+  const cancelled = await companion(["cancel", "task-ends"], { cwd: dir });
+  assert.match(cancelled.stdout, /Cancelled task-ends\./, cancelled.stderr);
+  assert.equal(isRunning(child.pid), false);
 });
 
 test("identity checks do not hold the state lock that finishing workers wait for", unixOnly, async (t) => {
