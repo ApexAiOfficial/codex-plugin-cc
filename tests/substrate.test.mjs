@@ -894,6 +894,35 @@ test("closing an app-server that ignores SIGTERM finishes within a bounded time"
     await waitFor(() => !isProcessAlive(appServerPid), { timeoutMs: 3000 });
   }));
 
+// A failed write ends the connection, not the app-server: close() still has to stop the process.
+for (const order of ["before", "during"]) {
+  test(`an app-server that only stopped reading is gone after close(), write failing ${order} it`, () =>
+    withEnv({ FAKE_SUBSTRATE_MODE: "ignore-term", CODEX_COMPANION_RPC_TIMEOUT_MS: "0" }, async () => {
+      const before = fake.entries().length;
+      const client = await CodexAppServerClient.connect(repo(), { disableBroker: true });
+      const [appServerPid] = appServerPids(before);
+      if (order === "before") {
+        client.proc.stdin.emit("error", brokenPipe());
+        await client.exitPromise;
+        await client.close();
+      } else {
+        const closing = client.close();
+        client.proc.stdin.emit("error", brokenPipe());
+        await closing;
+      }
+      assert.equal(isProcessAlive(appServerPid), false);
+    }));
+}
+
+test("an app-server that never initializes is stopped when connecting fails", () =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "hang-initialize", CODEX_COMPANION_RPC_TIMEOUT_MS: "300" }, async () => {
+    const before = fake.entries().length;
+    await assert.rejects(CodexAppServerClient.connect(repo(), { disableBroker: true }), /did not answer initialize/);
+    const [appServerPid] = appServerPids(before);
+    assert.ok(appServerPid);
+    await waitFor(() => !isProcessAlive(appServerPid), { timeoutMs: 3000 });
+  }));
+
 // Regression (#543): closing an app-server signalled only the app-server itself, so the processes
 // it had started (stdio MCP servers, the native binary behind the npm wrapper) kept running.
 test("closing an app-server also stops the processes it started, including ones that ignore SIGTERM", { skip: process.platform === "win32" }, (t) =>
