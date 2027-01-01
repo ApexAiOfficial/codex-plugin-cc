@@ -531,7 +531,7 @@ export class CodexAppServerClient {
     } catch (error) {
       if (client instanceof BrokerCodexAppServerClient) {
         client.socket?.destroy();
-      } else {
+      } else if (client.proc) {
         // Nobody gets this client, so nobody else could stop the app-server it started.
         await client.close().catch(() => {});
       }

@@ -910,9 +910,16 @@ for (const order of ["before", "during"]) {
         client.proc.stdin.emit("error", brokenPipe());
         await closing;
       }
-      assert.equal(isProcessAlive(appServerPid), false);
+      // A little room: on Windows the direct child is the shell, not the app-server.
+      await waitFor(() => !isProcessAlive(appServerPid), { timeoutMs: 1000 });
     }));
 }
+
+test("an app-server that could not be started at all fails at once", async () => {
+  const started = Date.now();
+  await assert.rejects(CodexAppServerClient.connect(path.join(repo(), ".git", "HEAD"), { disableBroker: true }));
+  assert.ok(Date.now() - started < 3000, "there is no process whose end could be waited for");
+});
 
 test("an app-server that never initializes is stopped when connecting fails", () =>
   withEnv({ FAKE_SUBSTRATE_MODE: "hang-initialize", CODEX_COMPANION_RPC_TIMEOUT_MS: "300" }, async () => {
