@@ -32,6 +32,7 @@ import {
   resolveWorktreesDir,
   updateJobFile,
   upsertJob,
+  withIntegrationLock,
   withStateLock,
   writeJobFile
 } from "./state.mjs";
@@ -49,6 +50,7 @@ import {
   appendLogLine,
   createJobLogFile,
   createJobRecord,
+  jobLeftovers,
   LAUNCH_GRACE_MS,
   nowIso,
   readJobHeartbeatAgeMs,
@@ -296,15 +298,22 @@ export function syncTicket(workspaceRoot, ticket) {
   return finalizeTicketTurn(workspaceRoot, ticket.id, job);
 }
 
+function openCancelProblem(workspaceRoot, ticket) {
+  return (ticket.lastJobId && readStoredJob(workspaceRoot, ticket.lastJobId)?.cancelProblem) || null;
+}
+
 /** While the cancel of a ticket's last turn is open, that turn may still write; nothing may build on it. */
 function assertNoOpenCancel(workspaceRoot, ticket) {
-  const problem = ticket.lastJobId ? readStoredJob(workspaceRoot, ticket.lastJobId)?.cancelProblem : null;
+  const problem = openCancelProblem(workspaceRoot, ticket);
   if (problem) {
     throw new Error(`The last turn of ${ticket.id} may still be running: ${problem.detail}. Run \`cancel ${ticket.id}\` again first.`);
   }
 }
 
-/** Serialize operations that change a ticket's workspace (followup, integrate, close). */
+/**
+ * Serialize operations on one ticket and its worktree (followup, integrate, close). It does not
+ * protect the checkout that all tickets share: integrate takes withIntegrationLock inside it.
+ */
 function withTicketOperationLock(workspaceRoot, ticketId, fn) {
   return withFileLock(path.join(resolveTicketsDir(workspaceRoot), `${ticketId}.op.lock`), fn);
 }
@@ -312,6 +321,16 @@ function withTicketOperationLock(workspaceRoot, ticketId, fn) {
 export function reconcileWorkspace(workspaceRoot) {
   reconcileActiveJobs(workspaceRoot);
   return listTickets(workspaceRoot).map((ticket) => syncTicket(workspaceRoot, ticket));
+}
+
+function assertParallelCapacity(workspaceRoot, tickets) {
+  const maxParallel = Number(getConfig(workspaceRoot).maxParallelTickets) || DEFAULT_MAX_PARALLEL_TICKETS;
+  const running = tickets.filter((ticket) => ticket.state === "running");
+  if (running.length >= maxParallel) {
+    throw new Error(
+      `${running.length} Codex tickets are already running (${running.map((ticket) => ticket.id).join(", ")}); the limit is ${maxParallel}. Wait for one to finish, or raise it with \`setup --max-parallel <n>\`.`
+    );
+  }
 }
 
 /**
@@ -323,13 +342,20 @@ export function reconcileWorkspace(workspaceRoot) {
 function launchTicketTurn(workspaceRoot, ticketId, { feedback = null, attachVerification = false, model = null, effort = null, create = null }, ctx) {
   const jobId = generateJobId("ticket");
   const title = `Codex ticket ${ticketId}`;
-  const logFile = createJobLogFile(workspaceRoot, jobId, title);
   let job;
   let ticket;
-  withStateLock(workspaceRoot, () => {
+  const { isolation, sandbox } = create ?? readTicket(workspaceRoot, ticketId) ?? {};
+  // A turn that writes in the lead's checkout never starts in the middle of an integration, so the
+  // look at running turns that integrate takes first (checkSharedWriters) stays true while it writes.
+  const withCheckout = isolation === "shared" && sandbox?.write ? withIntegrationLock : (_cwd, fn) => fn();
+  withCheckout(workspaceRoot, () => withStateLock(workspaceRoot, () => {
     const current = create ? null : readTicket(workspaceRoot, ticketId);
-    if (create && readTicket(workspaceRoot, ticketId)) {
-      throw new Error(`Ticket "${ticketId}" already exists. Pick another name, or use followup to continue it.`);
+    if (create) {
+      if (readTicket(workspaceRoot, ticketId)) {
+        throw new Error(`Ticket "${ticketId}" already exists. Pick another name, or use followup to continue it.`);
+      }
+      // Counted again under the lock: several delegates can pass the early check at the same time.
+      assertParallelCapacity(workspaceRoot, listTickets(workspaceRoot));
     }
     if (!create) {
       if (!current) {
@@ -356,6 +382,7 @@ function launchTicketTurn(workspaceRoot, ticketId, { feedback = null, attachVeri
       write: base.sandbox.write,
       ticketId
     });
+    const logFile = createJobLogFile(workspaceRoot, jobId, title);
     const request = { kind: "ticket-turn", ticketId, workspaceRoot, turn, feedback, attachVerification, model, effort };
     writeQueuedJob({ job, request, logFile });
     const turnEntry = { turn, jobId, startedAt: nowIso(), feedback: feedback ? shorten(feedback, 300) : null };
@@ -368,7 +395,7 @@ function launchTicketTurn(workspaceRoot, ticketId, { feedback = null, attachVeri
         record.turns.push(turnEntry);
       });
     }
-  });
+  }));
 
   try {
     spawnDetachedWorker({ scriptPath: ctx.scriptPath, cwd: workspaceRoot, job });
@@ -653,14 +680,7 @@ async function handleDelegate(argv, ctx) {
   // disposable scratch copy they may modify to reproduce and experiment; it is never integrated.
   const write = role === "implement" ? !options["read-only"] : isolation === "worktree";
 
-  const tickets = reconcileWorkspace(workspaceRoot);
-  const maxParallel = Number(getConfig(workspaceRoot).maxParallelTickets) || DEFAULT_MAX_PARALLEL_TICKETS;
-  const running = tickets.filter((ticket) => ticket.state === "running");
-  if (running.length >= maxParallel) {
-    throw new Error(
-      `${running.length} Codex tickets are already running (${running.map((ticket) => ticket.id).join(", ")}); the limit is ${maxParallel}. Wait for one to finish, or raise it with \`setup --max-parallel <n>\`.`
-    );
-  }
+  assertParallelCapacity(workspaceRoot, reconcileWorkspace(workspaceRoot));
 
   const ticketId = options.ticket ? validateTicketId(options.ticket) : deriveTicketId(options.title ?? brief);
   if (readTicket(workspaceRoot, ticketId)) {
@@ -676,7 +696,10 @@ async function handleDelegate(argv, ctx) {
   let worktree = null;
   let workdir = workspaceRoot;
   if (isolation === "worktree") {
-    worktree = createTicketWorktree({ repoRoot: workspaceRoot, worktreePath: path.join(resolveWorktreesDir(workspaceRoot), ticketId), ticketId });
+    // Under the integration lock, so the snapshot never shows another ticket half integrated.
+    worktree = withIntegrationLock(workspaceRoot, () =>
+      createTicketWorktree({ repoRoot: workspaceRoot, worktreePath: path.join(resolveWorktreesDir(workspaceRoot), ticketId), ticketId })
+    );
     workdir = worktree.path;
   }
 
@@ -1084,7 +1107,47 @@ async function handleIntegrate(argv, ctx) {
   const { options, positionals } = parse(argv, { valueOptions: ["cwd"], booleanOptions: ["json", "allow-conflicts"] });
   const workspaceRoot = resolveWorkspaceRoot(resolveCwd(options));
   const reference = requireTicket(workspaceRoot, positionals[0]);
-  withTicketOperationLock(workspaceRoot, reference.id, () => integrateTicket(workspaceRoot, readTicket(workspaceRoot, reference.id), options, ctx));
+  withTicketOperationLock(workspaceRoot, reference.id, () =>
+    withIntegrationLock(workspaceRoot, () => integrateTicket(workspaceRoot, readTicket(workspaceRoot, reference.id), options, ctx))
+  );
+}
+
+/** Whether Codex may be writing for this ticket now: its turn runs, or something of its last turn may have outlived it. */
+function mayStillWrite(workspaceRoot, ticket) {
+  if (ticket.state === "running" || openCancelProblem(workspaceRoot, ticket)) {
+    return true;
+  }
+  const lastJob = readStoredJob(workspaceRoot, ticket.lastJobId);
+  return lastJob?.failureKind === "worker-lost" && Boolean(jobLeftovers(lastJob).server);
+}
+
+/**
+ * A shared ticket writes in the same checkout without the integration lock: Codex could save an older
+ * version of a file over the integrated one. Refuse while such a turn runs, unless the ownership it
+ * declared covers none of the files to integrate. Ownership is a declaration, not a barrier, so that
+ * case gets a note.
+ */
+function checkSharedWriters(workspaceRoot, ticket) {
+  const writers = reconcileWorkspace(workspaceRoot).filter(
+    (other) => other.isolation === "shared" && other.sandbox?.write && mayStillWrite(workspaceRoot, other)
+  );
+  if (writers.length === 0) {
+    return [];
+  }
+  const paths = collectWorktreeChanges(ticket.worktree).changes.map((change) => change.path);
+  for (const writer of writers) {
+    const isOwned = writer.owns?.length ? compileOwnership(writer.owns) : () => true;
+    const shared = paths.filter(isOwned);
+    if (shared.length > 0) {
+      const why = writer.owns?.length ? `owns ${shared.join(", ")}` : "declared no ownership, so it may write any file";
+      throw new Error(
+        `Ticket ${writer.id} may still be writing in your checkout and ${why}. Nothing was integrated. Wait for it (\`wait ${writer.id}\`) or cancel it, then run integrate again.`
+      );
+    }
+  }
+  return writers.map(
+    (writer) => `Ticket ${writer.id} may still have been writing in your checkout. It declared ownership of other files only (${writer.owns.join(", ")}); check that it kept to them.`
+  );
 }
 
 function integrateTicket(workspaceRoot, ticket, options, ctx) {
@@ -1104,6 +1167,7 @@ function integrateTicket(workspaceRoot, ticket, options, ctx) {
     throw new Error(`The worktree for ${ticket.id} no longer exists at ${ticket.workdir}.`);
   }
   assertNoOpenCancel(workspaceRoot, ticket);
+  const notes = checkSharedWriters(workspaceRoot, ticket);
   const headNow = readHead(workspaceRoot);
   const result = integrateWorktree({
     repoRoot: workspaceRoot,
@@ -1121,7 +1185,6 @@ function integrateTicket(workspaceRoot, ticket, options, ctx) {
       ];
     });
   }
-  const notes = [];
   if (ticket.worktree.baseHead && headNow && ticket.worktree.baseHead !== headNow) {
     notes.push(`Your HEAD moved since this ticket started (${ticket.worktree.baseHead.slice(0, 10)} → ${headNow.slice(0, 10)}); the merge is per-file, so re-run combined validation.`);
   }
@@ -1142,6 +1205,26 @@ async function handleClose(argv, ctx) {
   withTicketOperationLock(workspaceRoot, reference.id, () =>
     closeTicket(workspaceRoot, syncTicket(workspaceRoot, readTicket(workspaceRoot, reference.id)), options)
   );
+}
+
+/**
+ * Conflicts that an integration recorded without writing them to the checkout. Integrate refuses
+ * those now; a ticket integrated by an older version may still carry them, and for these files the
+ * worktree is the only copy of Codex's version. A later integration of the same file supersedes the record.
+ */
+function uncarriedConflicts(ticket) {
+  const uncarried = new Set();
+  for (const integration of ticket.integrations ?? []) {
+    for (const file of integration.files ?? []) {
+      uncarried.delete(file.path);
+    }
+    for (const conflict of integration.conflicts ?? []) {
+      if (!integration.files?.some((file) => file.path === conflict.path)) {
+        uncarried.add(conflict.path);
+      }
+    }
+  }
+  return [...uncarried];
 }
 
 function closeTicket(workspaceRoot, ticket, options) {
@@ -1181,6 +1264,12 @@ function closeTicket(workspaceRoot, ticket, options) {
         `Ticket ${ticket.id} has ${pending.length} worktree change(s) that were never integrated. Run \`integrate ${ticket.id}\` first, or pass --force to accept without them.`
       );
     }
+  }
+  const uncarried = decision === "accepted" && !options["keep-worktree"] && !options.force ? uncarriedConflicts(ticket) : [];
+  if (uncarried.length > 0 && ticket.worktree && !ticket.worktree.removedAt && fs.existsSync(ticket.workdir)) {
+    throw new Error(
+      `Ticket ${ticket.id} was integrated with ${uncarried.length} conflict(s) that were not written to your checkout: ${uncarried.join(", ")}. Codex's version exists only in ${ticket.workdir}. Copy what you need, then pass --force to accept and remove the worktree, or --keep-worktree to keep it.`
+    );
   }
   const removeWorktree = Boolean(ticket.worktree && !ticket.worktree.removedAt && ((decision === "accepted" && !options["keep-worktree"]) || options.purge));
   if (removeWorktree) {

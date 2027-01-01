@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -60,25 +61,45 @@ export function snapshotWorkingTree(dir, options = {}) {
   }
 }
 
-/** Files that differ between two tree-ish values, with line counts where git can compute them. */
+/** NUL-separated Git output with one character per byte, so names that are not valid UTF-8 stay distinct. */
+function gitByteFields(cwd, args) {
+  const result = spawnSync("git", args, { cwd, encoding: "latin1", maxBuffer: 64 * 1024 * 1024, windowsHide: true });
+  if (result.error) {
+    throw result.error;
+  }
+  if (result.status !== 0) {
+    throw new Error(formatCommandFailure({ command: "git", args, ...result }));
+  }
+  return result.stdout.split("\0");
+}
+
+/**
+ * Files that differ between two tree-ish values, with line counts where git can compute them.
+ * `undecodable` marks a file whose name is not valid UTF-8: its `path` is for display only, because
+ * the decoded text names no file, or a different one.
+ */
 export function diffTrees(cwd, fromTree, toTree) {
   if (!fromTree || !toTree || fromTree === toTree) {
     return [];
   }
-  const nameStatus = gitChecked(cwd, ["diff", "--name-status", "-z", "--no-renames", fromTree, toTree]).split("\0");
+  const nameStatus = gitByteFields(cwd, ["diff", "--name-status", "-z", "--no-renames", fromTree, toTree]);
   const changes = [];
+  const byRawName = new Map();
   for (let index = 0; index + 1 < nameStatus.length; index += 2) {
     const status = nameStatus[index];
-    const filePath = nameStatus[index + 1];
-    if (status && filePath) {
-      changes.push({ path: filePath, status: status[0], added: null, deleted: null });
+    const rawName = nameStatus[index + 1];
+    if (status && rawName) {
+      const filePath = Buffer.from(rawName, "latin1").toString("utf8");
+      const undecodable = Buffer.from(filePath, "utf8").toString("latin1") !== rawName;
+      const change = { path: filePath, status: status[0], added: null, deleted: null, ...(undecodable ? { undecodable } : {}) };
+      changes.push(change);
+      byRawName.set(rawName, change);
     }
   }
-  const byPath = new Map(changes.map((change) => [change.path, change]));
-  const numstat = gitChecked(cwd, ["diff", "--numstat", "-z", "--no-renames", fromTree, toTree]).split("\0");
+  const numstat = gitByteFields(cwd, ["diff", "--numstat", "-z", "--no-renames", fromTree, toTree]);
   for (const entry of numstat) {
     const match = /^(\d+|-)\t(\d+|-)\t(.+)$/s.exec(entry);
-    const change = match ? byPath.get(match[3]) : null;
+    const change = match ? byRawName.get(match[3]) : null;
     if (change) {
       change.added = match[1] === "-" ? null : Number(match[1]);
       change.deleted = match[2] === "-" ? null : Number(match[2]);
@@ -143,7 +164,8 @@ export function reportedPathsRelativeTo(workdir, fileChanges) {
         }
         const absolute = path.resolve(root, candidate);
         const relative = path.relative(root, absolute);
-        if (relative && !relative.startsWith("..") && !path.isAbsolute(relative)) {
+        const outside = relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative);
+        if (relative && !outside) {
           paths.add(normalizeRepoPath(relative));
         } else {
           paths.add(normalizeRepoPath(candidate));

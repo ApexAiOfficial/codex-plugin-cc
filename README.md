@@ -12,6 +12,7 @@ they already have.
 - `/codex:review` for a normal read-only Codex review
 - `/codex:adversarial-review` for a steerable challenge review
 - `/codex:rescue`, `/codex:transfer`, `/codex:status`, `/codex:result`, and `/codex:cancel` to delegate work, hand off sessions, and manage background jobs
+- `/codex:setup` and `/codex:doctor` to check the install and diagnose problems
 
 ## Fork: Codex as a parallel engineer
 
@@ -125,8 +126,8 @@ The new install is for your user unless you choose another scope, even if upstre
 A pinned install stays on its tag: `/plugin marketplace update codex-plugin-cc` fetches the same tag again and does not move it. The pin is recorded in `~/.claude/settings.json` under `extraKnownMarketplaces` → `codex-plugin-cc` → `source` → `ref`, and Claude Code refuses to add the marketplace at another tag while that entry names the old one. To move to another release, newer or older, run these in a terminal (they keep the plugin's data directory):
 
 1. Let running Codex jobs finish (`/codex:status`).
-2. In `~/.claude/settings.json`, change that `"ref"` to the tag you want, for example `"v1.1.3"` to roll back to the previous release.
-3. Re-add the marketplace at that tag: `claude plugin marketplace add ApexAiOfficial/codex-plugin-cc#v1.1.3`
+2. In `~/.claude/settings.json`, change that `"ref"` to the tag you want, for example `"v1.1.4"`. The [changelog](./plugins/codex/CHANGELOG.md) lists the releases.
+3. Re-add the marketplace at that tag: `claude plugin marketplace add ApexAiOfficial/codex-plugin-cc#v1.1.4`
 4. Switch the plugin to it: `claude plugin update codex@codex-plugin-cc` (it also goes back to an older version).
 5. Restart Claude Code. Running sessions keep the version they loaded until then.
 
@@ -245,14 +246,17 @@ The plugin's existing `SessionStart` hook supplies the current transcript path a
 
 ### `/codex:status`
 
-Shows running and recent Codex jobs for the current repository.
+Shows running and recent Codex jobs for the current repository, open tickets, and Codex's account limits.
 
 Examples:
 
 ```bash
 /codex:status
 /codex:status task-abc123
+/codex:status --refresh-capacity
 ```
+
+`--refresh-capacity` asks Codex for the current account limits first. That runs no model and uses no quota.
 
 Use it to:
 
@@ -296,7 +300,7 @@ Examples:
 Checks whether Codex is installed and authenticated.
 If Codex is missing and npm is available, it can offer to install Codex for you.
 
-You can also use `/codex:setup` to manage the optional review gate.
+You can also use `/codex:setup` to manage the optional review gate, and `/codex:setup --max-parallel <n>` to set how many Codex tickets may run at once (1 to 16, default 3).
 
 #### Enabling review gate
 
@@ -309,6 +313,18 @@ When the review gate is enabled, the plugin uses a `Stop` hook to run a targeted
 
 > [!WARNING]
 > The review gate can create a long-running Claude/Codex loop and may drain usage limits quickly. Only enable it when you plan to actively monitor the session.
+
+### `/codex:doctor`
+
+Checks the health of the plugin in this repository: the Codex version, stored state and locks, the shared broker, workers, tickets and their worktrees.
+Each finding is OK, WARN or FAIL, with a hint how to fix it. It changes nothing.
+
+Examples:
+
+```bash
+/codex:doctor
+/codex:doctor --json
+```
 
 ## Typical Flows
 

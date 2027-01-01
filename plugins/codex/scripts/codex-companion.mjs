@@ -85,21 +85,21 @@ function printUsage() {
   console.log(
     [
       "Usage:",
-      "  node scripts/codex-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--json]",
-      "  node scripts/codex-companion.mjs review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>]",
-      "  node scripts/codex-companion.mjs adversarial-review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [focus text]",
-      "  node scripts/codex-companion.mjs task [--background] [--write] [--resume-last|--resume|--fresh] [--model <model|spark>] [--effort <none|minimal|low|medium|high|xhigh>] [prompt]",
+      "  node scripts/codex-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--max-parallel <n>] [--json]",
+      "  node scripts/codex-companion.mjs review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model>]",
+      "  node scripts/codex-companion.mjs adversarial-review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model>] [focus text]",
+      "  node scripts/codex-companion.mjs task [--background] [--write] [--resume-last|--resume|--fresh] [--model <model|spark>] [--effort <none|minimal|low|medium|high|xhigh>] [--prompt-file <path> | prompt]",
       "  node scripts/codex-companion.mjs transfer [--source <claude-jsonl>] [--json]",
-      "  node scripts/codex-companion.mjs status [job-id] [--all] [--json]",
+      "  node scripts/codex-companion.mjs status [job-id] [--wait] [--timeout-ms <ms>] [--poll-interval-ms <ms>] [--all] [--refresh-capacity] [--json]",
       "  node scripts/codex-companion.mjs result [job-id] [--json]",
       "  node scripts/codex-companion.mjs cancel [job-id|ticket] [--close-record] [--json]",
       "  node scripts/codex-companion.mjs doctor [--json] [--cwd <path>]",
       "",
       "Delegated engineering tickets (durable, one Codex thread per ticket):",
-      "  delegate [--ticket <name>] [--role implement|investigate|review] [--isolation shared|worktree] [--owns <path|glob>]... [--interface <contract>]... [--accept <command>]... [--network] [--read-only] [--model <m>] [--effort <e>] [--title <t>] [--brief-file <path> | brief]",
-      "  followup <ticket> [--no-verification] [--brief-file <path> | feedback]",
-      "  steer <ticket> <message>",
-      "  wait [ticket|job-id]... [--timeout-ms <ms>]",
+      "  delegate [--ticket <name>] [--role implement|investigate|review] [--isolation shared|worktree] [--owns <path|glob>]... [--interface <contract>]... [--accept <command>]... [--acceptance-notes <text>] [--network] [--read-only] [--model <m>] [--effort <e>] [--title <t>] [--brief-file <path> | brief]",
+      "  followup <ticket> [--no-verification] [--model <m>] [--effort <e>] [--brief-file <path> | feedback]",
+      "  steer <ticket> [--timeout-ms <ms>] <message>",
+      "  wait [ticket|job-id]... [--timeout-ms <ms>] [--poll-interval-ms <ms>]",
       "  tickets [--all]",
       "  show <ticket> [--turn <n>] [--commands | --command <n> | --prompt]",
       "  verify <ticket> [--no-run] [--timeout-ms <ms>]",
@@ -108,7 +108,7 @@ function printUsage() {
       "  preflight [--network] [--read-only] [--check <command>]...",
       "  watch [--interval-ms <ms>]",
       "",
-      "All commands accept --cwd <path> and --json."
+      "All commands accept --cwd <path>, and all but watch accept --json."
     ].join("\n")
   );
 }
@@ -954,7 +954,10 @@ async function handleStatus(argv) {
   const reference = positionals[0] ?? "";
   if (options["refresh-capacity"]) {
     // One no-model account/rateLimits/read on a private app-server; the capacity observer records it.
-    await withCodexClient(cwd, (client) => requestAccountRateLimits(client), { direct: true }).catch(() => {});
+    await withCodexClient(cwd, (client) => requestAccountRateLimits(client), { direct: true }).catch((error) => {
+      // Status still answers, from what was stored before; say that it is not the refreshed state.
+      process.stderr.write(`Could not refresh Codex capacity: ${error?.message ?? error}\n`);
+    });
   }
   if (reference) {
     const snapshot = options.wait

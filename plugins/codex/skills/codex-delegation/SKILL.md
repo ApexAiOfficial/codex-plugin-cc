@@ -71,7 +71,7 @@ Poor packages include tiny fixes, work that needs constant back-and-forth, chang
 
    The failing output from the last `verify` is attached automatically. Resolve blockers first: install the dependency, provide the fixture, or make the interface decision, then follow up with "Unblocked: …". After three or four unproductive turns, re-scope or reclaim the work instead of retrying.
 
-7. **Integrate worktree tickets** with `integrate <ticket>`. It performs a per-file three-way merge into the checkout and never touches the index. It writes nothing if any file conflicts, unless `--allow-conflicts` is given. Shared tickets are already in the checkout.
+7. **Integrate worktree tickets** with `integrate <ticket>`. It performs a per-file three-way merge into the checkout and never touches the index. It writes nothing if any file conflicts. `--allow-conflicts` writes conflict markers for overlapping text edits and lists them: resolve them before closing. A binary, delete-vs-modify, symlink, or mode conflict aborts it either way. Shared tickets are already in the checkout.
 
 8. **Run combined validation** (the full relevant test suite, build, and lint) on the integrated state. Package success does not prove integration success.
 

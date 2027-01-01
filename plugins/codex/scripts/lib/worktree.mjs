@@ -6,13 +6,18 @@ import path from "node:path";
 import process from "node:process";
 
 import { diffTrees, readHead, snapshotWorkingTree } from "./evidence.mjs";
+import { renameWithRetry } from "./locking.mjs";
 import { formatCommandFailure, runCommand } from "./process.mjs";
 
 // Ignored dependency directories that a fresh worktree lacks and Codex cannot reinstall offline.
 export const DEFAULT_LINKED_DIRS = ["node_modules", ".venv", "venv"];
 const REF_PREFIX = "refs/codex-companion/tickets";
-const JOURNAL_VERSION = 2;
+const JOURNAL_VERSION = 3;
+// Written by 1.1.5 and older. They removed a file before writing it, so it can be absent after a kill.
+const JOURNAL_VERSION_REMOVE_FIRST = 2;
 const JOURNAL_MANIFEST = "manifest.json";
+// What a journal holds before its manifest is complete.
+const JOURNAL_DRAFT_FILE = /^(?:\d+\.bin|manifest\.json\.tmp)$/;
 const SNAPSHOT_IDENTITY = {
   GIT_AUTHOR_NAME: "Codex Companion",
   GIT_AUTHOR_EMAIL: "codex-companion@localhost",
@@ -198,11 +203,13 @@ function readTreeEntry(repoRoot, treeish, filePath) {
     return null;
   }
   const [meta] = listing.split("\t");
-  const [mode, type, object] = meta.split(" ");
+  const [mode, type] = meta.split(" ");
   if (type !== "blob") {
     return { mode, type, content: null };
   }
-  return { mode, type, content: gitBuffer(repoRoot, ["cat-file", "blob", object]) };
+  // As a checkout would write it: line endings and filters (Git LFS, git-crypt) applied. Compared raw,
+  // an untouched file would look edited, and a new one would land as its stored form (an LFS pointer).
+  return { mode, type, content: gitBuffer(repoRoot, ["cat-file", "--filters", `${treeish}:${filePath}`]) };
 }
 
 function readWorkingFile(filePath) {
@@ -216,12 +223,12 @@ function readWorkingFile(filePath) {
     throw error;
   }
   if (stat.isSymbolicLink()) {
-    return { mode: "120000", content: Buffer.from(fs.readlinkSync(filePath)) };
+    return { mode: "120000", content: fs.readlinkSync(filePath, { encoding: "buffer" }) };
   }
   if (!stat.isFile()) {
     return { mode: "dir", content: null };
   }
-  return { mode: stat.mode & 0o111 ? "100755" : "100644", content: fs.readFileSync(filePath) };
+  return { mode: stat.mode & 0o111 ? "100755" : "100644", permissions: stat.mode & 0o7777, content: fs.readFileSync(filePath) };
 }
 
 function sameContent(left, right) {
@@ -232,6 +239,29 @@ function sameContent(left, right) {
   const leftIsLink = left.mode === "120000";
   const rightIsLink = right.mode === "120000";
   return leftIsLink === rightIsLink && Boolean(left.content) && Boolean(right.content) && left.content.equals(right.content);
+}
+
+/** Whether file modes in this checkout mean anything (`core.fileMode`; never on Windows). */
+function tracksFileModes(repoRoot) {
+  return process.platform !== "win32" && git(repoRoot, ["config", "--bool", "core.fileMode"]).stdout?.trim() !== "false";
+}
+
+/**
+ * Three-way merge of the executable bit: whichever side changed it wins. Without a base, both sides
+ * added the file and a difference is a conflict (null).
+ */
+function mergeMode(ours, base, theirs) {
+  if (ours.mode === theirs.mode) {
+    return theirs.mode;
+  }
+  if (!base) {
+    return null;
+  }
+  return theirs.mode === base.mode ? ours.mode : theirs.mode;
+}
+
+function isRegularFile(entry) {
+  return entry?.mode === "100644" || entry?.mode === "100755";
 }
 
 function isText(buffer) {
@@ -250,7 +280,8 @@ function mergeText(repoRoot, ours, base, theirs, labels) {
       ["merge-file", "-p", "-L", labels[0], "-L", labels[1], "-L", labels[2], ...files],
       { cwd: repoRoot, encoding: "buffer", maxBuffer: 256 * 1024 * 1024, windowsHide: true }
     );
-    if (result.status == null || result.status < 0) {
+    // The status is the number of conflicts, at most 127; an error (git returns -1) arrives as 255.
+    if (result.status == null || result.status < 0 || result.status > 127) {
       return { clean: false, content: null };
     }
     return { clean: result.status === 0, content: result.stdout };
@@ -263,12 +294,33 @@ function sha256(data) {
   return createHash("sha256").update(data).digest("hex");
 }
 
-function intendedTargetState(step) {
+function permissionsOf(entry) {
+  return entry.mode === "100755" ? 0o755 : 0o644;
+}
+
+/** What integration leaves at a target. The mode is recorded only where modes mean something. */
+function intendedTargetState(step, modesMatter) {
   if (step.action === "delete") {
     return { kind: "absent" };
   }
-  const kind = step.entry.mode === "120000" ? "symlink" : "file";
-  return { kind, sha256: sha256(step.entry.content) };
+  if (step.entry.mode === "120000") {
+    return { kind: "symlink", sha256: sha256(step.entry.content) };
+  }
+  return { kind: "file", ...(modesMatter ? { mode: permissionsOf(step.entry) } : {}), sha256: sha256(step.entry.content) };
+}
+
+/** The target state of an entry read by readWorkingFile; "other" matches nothing that can be journaled. */
+function targetStateOf(entry) {
+  if (!entry) {
+    return { kind: "absent" };
+  }
+  if (!entry.content) {
+    return { kind: "other" };
+  }
+  if (entry.mode === "120000") {
+    return { kind: "symlink", sha256: sha256(entry.content) };
+  }
+  return { kind: "file", mode: entry.permissions, sha256: sha256(entry.content) };
 }
 
 function readTargetState(target) {
@@ -300,7 +352,7 @@ function sameTargetState(actual, expected) {
   if (actual.sha256 !== expected.sha256) {
     return false;
   }
-  return expected.kind !== "file" || !Number.isInteger(expected.mode) || actual.mode === expected.mode;
+  return expected.kind !== "file" || process.platform === "win32" || !Number.isInteger(expected.mode) || actual.mode === expected.mode;
 }
 
 function captureTarget(target, journalDir, index) {
@@ -335,7 +387,20 @@ function writeManifest(journalDir, manifest) {
   fs.renameSync(temporary, path.join(journalDir, JOURNAL_MANIFEST));
 }
 
-function createIntegrationJournal({ repoRoot, ticketId, journalDir, plan, integratedCommit }) {
+/**
+ * The manifest goes first, in one step: without it, a journal never describes a half-applied
+ * integration, so whatever is left of it is safe to discard.
+ */
+function removeJournal(journalDir) {
+  fs.rmSync(path.join(journalDir, JOURNAL_MANIFEST));
+  try {
+    fs.rmSync(journalDir, { recursive: true, force: true });
+  } catch {
+    // The next integrate of this ticket discards the rest.
+  }
+}
+
+function createIntegrationJournal({ repoRoot, ticketId, journalDir, plan, integratedCommit, modesMatter }) {
   const integratedRef = `${REF_PREFIX}/${ticketId}/integrated`;
   fs.mkdirSync(path.dirname(journalDir), { recursive: true });
   fs.mkdirSync(journalDir);
@@ -344,10 +409,15 @@ function createIntegrationJournal({ repoRoot, ticketId, journalDir, plan, integr
       .filter((step) => step.action === "write" || step.action === "delete")
       .map((step, index) => {
         const target = assertSafeTarget(repoRoot, step.path);
+        const state = captureTarget(target, journalDir, index);
+        // The merge was computed from the content read while planning; never write it over newer content.
+        if (!sameTargetState(state, step.plannedFrom)) {
+          throw new Error(`${step.path} changed in your checkout while the integration was being prepared. Nothing was written; run integrate again.`);
+        }
         return {
           path: step.path,
-          state: captureTarget(target, journalDir, index),
-          intendedState: intendedTargetState(step)
+          state,
+          intendedState: intendedTargetState(step, modesMatter)
         };
       });
     const manifest = {
@@ -379,29 +449,111 @@ function removeEmptyParents(repoRoot, target) {
   }
 }
 
-function restoreTarget(repoRoot, journalDir, entry) {
-  const target = assertSafeTarget(repoRoot, entry.path);
-  if (entry.state.kind === "absent") {
-    fs.rmSync(target, { force: true });
-    removeEmptyParents(repoRoot, target);
-    return;
-  }
+/**
+ * The name a file has next to its target until it is complete. Derived from the journal's path, so
+ * the run after a kill finds what was left behind.
+ */
+function temporaryNameFor(journalDir) {
+  return `.codex-integrate-${sha256(path.resolve(journalDir)).slice(0, 16)}.tmp`;
+}
 
-  const safeTarget = ensureSafeParent(repoRoot, entry.path);
-  fs.rmSync(safeTarget, { force: true });
-  const data = fs.readFileSync(path.join(journalDir, entry.state.dataFile));
-  const checkedTarget = assertSafeTarget(repoRoot, entry.path);
-  if (entry.state.kind === "symlink") {
-    fs.symlinkSync(data, checkedTarget);
+/** Windows refuses to rename over a read-only file or over a link to a directory. */
+function makeReplaceableOnWindows(target) {
+  const stat = fs.lstatSync(target, { throwIfNoEntry: false });
+  if (stat?.isSymbolicLink()) {
+    fs.rmSync(target, { force: true });
+  } else if (stat && !(stat.mode & 0o200)) {
+    fs.chmodSync(target, 0o666);
+  }
+}
+
+/**
+ * Put `next` ({ kind, mode, content }) at a target: written in full beside it, then renamed over it,
+ * so a kill leaves the old file or the new one. `confirm` runs directly before the change, and
+ * throws to leave the target alone.
+ */
+function replaceTarget(repoRoot, filePath, temporaryName, next, confirm) {
+  if (next.kind === "absent") {
+    const target = assertSafeTarget(repoRoot, filePath);
+    confirm(target);
+    fs.rmSync(target, { force: true });
     return;
   }
-  if (entry.state.kind !== "file" || !Number.isInteger(entry.state.mode)) {
+  const temporary = path.join(path.dirname(ensureSafeParent(repoRoot, filePath)), temporaryName);
+  try {
+    fs.rmSync(temporary, { force: true });
+    if (next.kind === "symlink") {
+      fs.symlinkSync(process.platform === "win32" ? next.content.toString() : next.content, temporary);
+    } else {
+      fs.writeFileSync(temporary, next.content, { flag: "wx", mode: 0o600 });
+      if (process.platform !== "win32") {
+        fs.chmodSync(temporary, next.mode);
+      }
+    }
+    // Checked again for every attempt: a parent replaced after planning must not redirect the write
+    // outside the checkout, and the target may have been saved in the meantime.
+    renameWithRetry(temporary, path.resolve(repoRoot, filePath), () => {
+      const target = assertSafeTarget(repoRoot, filePath);
+      confirm(target);
+      if (process.platform === "win32") {
+        makeReplaceableOnWindows(target);
+      }
+    });
+  } catch (error) {
+    fs.rmSync(temporary, { force: true });
+    removeEmptyParents(repoRoot, temporary);
+    throw error;
+  }
+}
+
+function targetChangedError(message) {
+  const error = /** @type {Error & { code?: string }} */ (new Error(message));
+  error.code = "ERR_INTEGRATION_TARGET_CHANGED";
+  return error;
+}
+
+/**
+ * Put back one target's earlier state, but only over what integration itself left there. Returns
+ * "unchanged" (already in its earlier state), "restored", or "diverged" (somebody changed it since).
+ */
+function restoreTarget(repoRoot, journalDir, entry, { temporaryName, absentPossible }) {
+  const target = assertSafeTarget(repoRoot, entry.path);
+  const temporary = path.join(path.dirname(target), temporaryName);
+  const interruptedWrite = Boolean(fs.lstatSync(temporary, { throwIfNoEntry: false }));
+  fs.rmSync(temporary, { force: true });
+
+  const leftByIntegration = (state) => sameTargetState(state, entry.intendedState) || (absentPossible && state.kind === "absent");
+  const current = readTargetState(target);
+  if (sameTargetState(current, entry.state)) {
+    if (interruptedWrite && entry.state.kind === "absent") {
+      removeEmptyParents(repoRoot, target);
+    }
+    return "unchanged";
+  }
+  if (!leftByIntegration(current)) {
+    return "diverged";
+  }
+  const restorable = ["absent", "symlink"].includes(entry.state.kind) || (entry.state.kind === "file" && Number.isInteger(entry.state.mode));
+  if (!restorable) {
     throw new Error(`Invalid integration journal entry for ${entry.path}.`);
   }
-  fs.writeFileSync(checkedTarget, data);
-  if (process.platform !== "win32") {
-    fs.chmodSync(checkedTarget, entry.state.mode);
+  const content = entry.state.kind === "absent" ? null : fs.readFileSync(path.join(journalDir, entry.state.dataFile));
+  try {
+    replaceTarget(repoRoot, entry.path, temporaryName, { ...entry.state, content }, (checkedTarget) => {
+      if (!leftByIntegration(readTargetState(checkedTarget))) {
+        throw targetChangedError(`${entry.path} changed while its earlier state was being restored.`);
+      }
+    });
+  } catch (error) {
+    if (error.code === "ERR_INTEGRATION_TARGET_CHANGED") {
+      return "diverged";
+    }
+    throw error;
   }
+  if (entry.state.kind === "absent") {
+    removeEmptyParents(repoRoot, target);
+  }
+  return "restored";
 }
 
 function restoreIntegratedRef(repoRoot, manifest) {
@@ -419,24 +571,27 @@ function restoreIntegratedRef(repoRoot, manifest) {
   }
 }
 
-function restoreIntegrationJournal({ repoRoot, journalDir, manifest, protectLeadChanges = false }) {
+/**
+ * Undo an integration that did not finish. `entries` are the targets it may have changed: all of
+ * the journal after a kill, those it had reached when it stops by itself.
+ */
+function restoreIntegrationJournal({ repoRoot, journalDir, manifest, entries = manifest.entries }) {
   const errors = [];
   const restored = [];
   const diverged = [];
-  for (const entry of manifest.entries) {
+  const context = {
+    temporaryName: temporaryNameFor(journalDir),
+    // Nothing else removes a file on its way to another state (see makeReplaceableOnWindows).
+    absentPossible: manifest.version === JOURNAL_VERSION_REMOVE_FIRST || process.platform === "win32"
+  };
+  for (const entry of entries) {
     try {
-      if (protectLeadChanges) {
-        const currentState = readTargetState(assertSafeTarget(repoRoot, entry.path));
-        if (sameTargetState(currentState, entry.state)) {
-          continue;
-        }
-        if (!sameTargetState(currentState, entry.intendedState)) {
-          diverged.push(entry.path);
-          continue;
-        }
+      const outcome = restoreTarget(repoRoot, journalDir, entry, context);
+      if (outcome === "restored") {
+        restored.push(entry.path);
+      } else if (outcome === "diverged") {
+        diverged.push(entry.path);
       }
-      restoreTarget(repoRoot, journalDir, entry);
-      restored.push(entry.path);
     } catch (error) {
       errors.push(error);
     }
@@ -447,8 +602,12 @@ function restoreIntegrationJournal({ repoRoot, journalDir, manifest, protectLead
     errors.push(error);
   }
   if (diverged.length > 0) {
+    // The journal may be removed by hand only if these files are all it is still needed for.
+    const wayOut = errors.length === 0 ? " Everything else was put back. Copy what you need, remove that directory, and run integrate again." : "";
     const error = /** @type {Error & { code?: string, paths?: string[] }} */ (
-      new Error(`Refusing to overwrite paths changed after the interrupted integration: ${diverged.join(", ")}.`)
+      new Error(
+        `Refusing to overwrite paths changed after the interrupted integration: ${diverged.join(", ")}. Their state from before it is kept in ${journalDir} (manifest.json says which file is which).${wayOut}`
+      )
     );
     error.code = "ERR_INTEGRATION_RECOVERY_CONFLICT";
     error.paths = diverged;
@@ -461,7 +620,7 @@ function restoreIntegrationJournal({ repoRoot, journalDir, manifest, protectLead
     const suffix = diverged.length > 0 ? ` Diverged paths: ${diverged.join(", ")}.` : "";
     throw new AggregateError(errors, `Failed to restore interrupted integration from ${journalDir}.${suffix}`);
   }
-  fs.rmSync(journalDir, { recursive: true, force: true });
+  removeJournal(journalDir);
   return restored;
 }
 
@@ -481,12 +640,19 @@ export function recoverInterruptedIntegration({ repoRoot, worktree, journalDir =
   }
 
   const manifestPath = path.join(journalDir, JOURNAL_MANIFEST);
-  if (!fs.existsSync(manifestPath)) {
-    throw new Error(`Refusing incomplete integration journal without a manifest: ${journalDir}`);
+  const contents = fs.readdirSync(journalDir, { withFileTypes: true });
+  if (!contents.some((item) => item.name === JOURNAL_MANIFEST)) {
+    // The first file is written only after the manifest is in place, and the manifest is removed only
+    // once all of them are written or put back. So there is nothing to undo, if this is a journal.
+    if (!contents.every((item) => item.isFile() && JOURNAL_DRAFT_FILE.test(item.name))) {
+      throw new Error(`Refusing incomplete integration journal without a manifest: ${journalDir} holds files that integrate does not write there.`);
+    }
+    fs.rmSync(journalDir, { recursive: true, force: true });
+    return { recovered: false, journalDir, restored: [] };
   }
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
   if (
-    manifest.version !== JOURNAL_VERSION ||
+    ![JOURNAL_VERSION, JOURNAL_VERSION_REMOVE_FIRST].includes(manifest.version) ||
     manifest.repoRoot !== path.resolve(repoRoot) ||
     !Array.isArray(manifest.entries) ||
     !manifest.entries.every((entry) =>
@@ -498,39 +664,40 @@ export function recoverInterruptedIntegration({ repoRoot, worktree, journalDir =
   ) {
     throw new Error(`Invalid integration journal manifest: ${manifestPath}`);
   }
-  const restored = restoreIntegrationJournal({ repoRoot, journalDir, manifest, protectLeadChanges: true });
+  const restored = restoreIntegrationJournal({ repoRoot, journalDir, manifest });
   return { recovered: true, journalDir, restored };
-}
-
-function writeEntry(repoRoot, filePath, entry) {
-  const target = ensureSafeParent(repoRoot, filePath);
-  fs.rmSync(target, { force: true });
-  const checkedTarget = assertSafeTarget(repoRoot, filePath);
-  if (entry.mode === "120000") {
-    fs.symlinkSync(entry.content.toString(), checkedTarget);
-    return;
-  }
-  fs.writeFileSync(checkedTarget, entry.content);
-  if (process.platform !== "win32") {
-    fs.chmodSync(checkedTarget, entry.mode === "100755" ? 0o755 : 0o644);
-  }
 }
 
 /**
  * Apply a worktree's not-yet-integrated changes to the lead's checkout with a per-file three-way
  * merge (base = last integration point, ours = lead's checkout, theirs = worktree). Nothing is
- * written unless every file merges cleanly, or `allowConflicts` is set (conflict markers are then
- * written for text files). The lead's index is never touched.
+ * written unless every file merges cleanly, or `allowConflicts` is set and every conflict can be
+ * written as conflict markers in a text file. The other conflicts (`unmergeable`: binary files,
+ * symlinks, delete against modify, modes) always refuse the whole integration: applying the rest
+ * would record as integrated a change that exists only in the worktree. The lead's index is never
+ * touched. Callers serialize integrations into one checkout (withIntegrationLock). Anyone else may
+ * save a file at any time, so each target is compared with what the plan was made from directly
+ * before it is replaced; only a save between that comparison and the rename goes unseen.
  */
 export function integrateWorktree({ repoRoot, worktree, ticketId, allowConflicts = false, journalDir = `${worktree.path}.integration-journal` }) {
   const recovery = recoverInterruptedIntegration({ repoRoot, worktree, journalDir });
   const base = worktree.integrationBase ?? worktree.baseCommit;
   const { tree: theirsTree, changes } = collectWorktreeChanges(worktree);
+  const modesMatter = changes.length > 0 && tracksFileModes(repoRoot);
   const plan = [];
   const conflicts = [];
-  let unsafePath = false;
+  const unmergeable = [];
+  const refuse = (filePath, reason) => {
+    conflicts.push({ path: filePath, reason });
+    unmergeable.push(filePath);
+  };
 
   for (const change of changes) {
+    if (change.undecodable) {
+      // Before any lookup: the decoded name can be that of another file.
+      refuse(change.path, "the file name cannot be read (not valid UTF-8)");
+      continue;
+    }
     const baseEntry = readTreeEntry(repoRoot, base, change.path);
     const theirsEntry = readTreeEntry(repoRoot, theirsTree, change.path);
     let target;
@@ -540,51 +707,93 @@ export function integrateWorktree({ repoRoot, worktree, ticketId, allowConflicts
       if (error.code !== "ERR_INTEGRATION_PATH_TRAVERSAL") {
         throw error;
       }
-      conflicts.push({ path: change.path, reason: "path traverses a symlink" });
-      unsafePath = true;
+      refuse(change.path, "path traverses a symlink");
+      continue;
+    }
+    if (change.status === "D" ? !baseEntry : !theirsEntry) {
+      // Git listed the change, but the path does not resolve.
+      refuse(change.path, "the file name cannot be read");
+      continue;
+    }
+    if (theirsEntry && !theirsEntry.content) {
+      refuse(change.path, theirsEntry.type === "commit" ? "a submodule or nested repository cannot be merged" : "the worktree's version cannot be read");
       continue;
     }
     const oursEntry = readWorkingFile(target);
+    const plannedFrom = targetStateOf(oursEntry);
 
+    if (theirsEntry && isRegularFile(oursEntry) && isRegularFile(theirsEntry)) {
+      if (!modesMatter) {
+        oursEntry.mode = isRegularFile(baseEntry) ? baseEntry.mode : theirsEntry.mode;
+      }
+      const mode = mergeMode(oursEntry, isRegularFile(baseEntry) ? baseEntry : null, theirsEntry);
+      if (!mode) {
+        refuse(change.path, "both sides added the file, one of them executable");
+        continue;
+      }
+      theirsEntry.mode = mode;
+    }
+
+    if (!theirsEntry && modesMatter && isRegularFile(oursEntry) && isRegularFile(baseEntry) && oursEntry.mode !== baseEntry.mode) {
+      refuse(change.path, "Codex deleted a file the lead modified");
+      continue;
+    }
     if (sameContent(oursEntry, baseEntry)) {
-      plan.push({ path: change.path, target, action: theirsEntry ? "write" : "delete", entry: theirsEntry, status: change.status });
+      plan.push({ path: change.path, target, action: theirsEntry ? "write" : "delete", entry: theirsEntry, status: change.status, plannedFrom });
       continue;
     }
     if (sameContent(oursEntry, theirsEntry)) {
-      plan.push({ path: change.path, target, action: "unchanged", status: change.status });
+      // Same bytes; only the executable bit may still have to be carried over.
+      const action = theirsEntry && oursEntry.mode !== theirsEntry.mode ? "write" : "unchanged";
+      plan.push({ path: change.path, target, action, entry: theirsEntry, status: change.status, plannedFrom });
+      continue;
+    }
+    if (isRegularFile(oursEntry) && isRegularFile(theirsEntry) && sameContent(theirsEntry, baseEntry)) {
+      // Codex changed only the mode; the lead's content stands.
+      plan.push({ path: change.path, target, action: "write", entry: { mode: theirsEntry.mode, content: oursEntry.content }, status: "merged", plannedFrom });
       continue;
     }
     const mergeable =
-      oursEntry?.content && theirsEntry?.content && oursEntry.mode !== "120000" && theirsEntry.mode !== "120000" &&
-      isText(oursEntry.content) && isText(theirsEntry.content) && (!baseEntry || isText(baseEntry.content));
+      isRegularFile(oursEntry) && isRegularFile(theirsEntry) && isText(oursEntry.content) && isText(theirsEntry.content) &&
+      (!baseEntry || (isRegularFile(baseEntry) && isText(baseEntry.content)));
     if (mergeable) {
       const merged = mergeText(repoRoot, oursEntry.content, baseEntry?.content ?? Buffer.alloc(0), theirsEntry.content, [
         "lead",
         "base",
         `codex/${ticketId}`
       ]);
+      if (!merged.content) {
+        refuse(change.path, "git could not merge the two versions");
+        continue;
+      }
+      const entry = { mode: theirsEntry.mode, content: merged.content };
       if (merged.clean) {
-        plan.push({ path: change.path, target, action: "write", entry: { mode: theirsEntry.mode, content: merged.content }, status: "merged" });
+        plan.push({ path: change.path, target, action: "write", entry, status: "merged", plannedFrom });
         continue;
       }
       conflicts.push({ path: change.path, reason: "both sides changed overlapping lines" });
-      if (merged.content) {
-        plan.push({ path: change.path, target, action: "write", entry: { mode: theirsEntry.mode, content: merged.content }, status: "conflict", conflict: true });
-      }
+      plan.push({ path: change.path, target, action: "write", entry, status: "conflict", plannedFrom });
       continue;
     }
-    conflicts.push({
-      path: change.path,
-      reason: !theirsEntry
+    refuse(
+      change.path,
+      !theirsEntry
         ? "Codex deleted a file the lead modified"
         : !oursEntry
           ? "the lead deleted a file Codex modified"
           : "both sides changed a binary, symlink, or non-file entry"
-    });
+    );
   }
 
-  if (unsafePath || (conflicts.length > 0 && !allowConflicts)) {
-    return { applied: false, conflicts, files: plan.map(({ path: filePath, action, status }) => ({ path: filePath, action, status })), theirsTree, recovery };
+  if (unmergeable.length > 0 || (conflicts.length > 0 && !allowConflicts)) {
+    return {
+      applied: false,
+      conflicts,
+      unmergeable,
+      files: plan.map(({ path: filePath, action, status }) => ({ path: filePath, action, status })),
+      theirsTree,
+      recovery
+    };
   }
 
   // Creating the commit object cannot alter the checkout or record a completed integration, so do
@@ -593,32 +802,48 @@ export function integrateWorktree({ repoRoot, worktree, ticketId, allowConflicts
   const mutablePlan = plan.filter((step) => step.action === "write" || step.action === "delete");
   let manifest = null;
   if (mutablePlan.length > 0) {
-    manifest = createIntegrationJournal({ repoRoot, ticketId, journalDir, plan: mutablePlan, integratedCommit });
+    manifest = createIntegrationJournal({ repoRoot, ticketId, journalDir, plan: mutablePlan, integratedCommit, modesMatter });
   }
+  const temporaryName = temporaryNameFor(journalDir);
+  const reached = new Set();
 
   try {
-    for (const step of mutablePlan) {
-      // Re-check at the last possible point so a parent replaced after planning cannot redirect an
-      // integration write outside the checkout.
-      assertSafeTarget(repoRoot, step.path);
-      if (step.action === "write") {
-        writeEntry(repoRoot, step.path, step.entry);
-      } else {
-        fs.rmSync(assertSafeTarget(repoRoot, step.path), { force: true });
-      }
+    for (const [index, step] of mutablePlan.entries()) {
+      const entry = manifest.entries[index];
+      const next =
+        step.action === "delete"
+          ? { kind: "absent" }
+          : { kind: entry.intendedState.kind, mode: permissionsOf(step.entry), content: step.entry.content };
+      replaceTarget(repoRoot, step.path, temporaryName, next, (target) => {
+        const current = readTargetState(target);
+        if (!sameTargetState(current, entry.state)) {
+          if (current.kind !== "absent") {
+            // Saved between two attempts of a rename that Windows refused at first: never written.
+            reached.delete(entry);
+          }
+          throw targetChangedError(`${step.path} changed in your checkout during the integration, which stopped before writing that file.`);
+        }
+        reached.add(entry);
+      });
     }
     pinRef(repoRoot, ticketId, "integrated", integratedCommit);
     if (manifest) {
-      fs.rmSync(journalDir, { recursive: true });
+      removeJournal(journalDir);
     }
   } catch (error) {
     if (!manifest) {
       throw error;
     }
     try {
-      restoreIntegrationJournal({ repoRoot, journalDir, manifest });
+      restoreIntegrationJournal({ repoRoot, journalDir, manifest, entries: reached });
     } catch (rollbackError) {
-      throw new AggregateError([error, rollbackError], `Integration failed and rollback was incomplete; recovery journal retained at ${journalDir}.`);
+      throw new AggregateError(
+        [error, rollbackError],
+        `Integration failed and rollback was incomplete; recovery journal retained at ${journalDir}. ${error.message} ${rollbackError.message}`
+      );
+    }
+    if (error.code === "ERR_INTEGRATION_TARGET_CHANGED") {
+      error.message += " What it had already written was undone; run integrate again.";
     }
     throw error;
   }
@@ -626,6 +851,7 @@ export function integrateWorktree({ repoRoot, worktree, ticketId, allowConflicts
   return {
     applied: true,
     conflicts,
+    unmergeable,
     files: plan.map(({ path: filePath, action, status }) => ({ path: filePath, action, status })),
     theirsTree,
     integratedCommit,

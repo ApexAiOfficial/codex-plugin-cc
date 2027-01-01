@@ -29,8 +29,10 @@ Modified upstream files (paths from the repository root):
   package.json
   plugins/codex/.claude-plugin/plugin.json
   plugins/codex/CHANGELOG.md
+  plugins/codex/commands/cancel.md
   plugins/codex/commands/rescue.md
   plugins/codex/commands/setup.md
+  plugins/codex/commands/status.md
   plugins/codex/scripts/app-server-broker.mjs
   plugins/codex/scripts/codex-companion.mjs
   plugins/codex/scripts/lib/app-server-protocol.d.ts

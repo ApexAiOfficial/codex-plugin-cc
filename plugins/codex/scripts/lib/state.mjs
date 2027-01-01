@@ -13,6 +13,9 @@ const PLUGIN_DATA_ENV = "CLAUDE_PLUGIN_DATA";
 const FALLBACK_STATE_ROOT_DIR = path.join(os.tmpdir(), "codex-companion");
 const STATE_FILE_NAME = "state.json";
 const LOCK_FILE_NAME = "state.lock";
+const INTEGRATION_LOCK_FILE_NAME = "integrate.lock";
+// An integration takes a while per file, so a waiting one needs more than the state lock's default.
+const INTEGRATION_LOCK_TIMEOUT_MS = 2 * 60 * 1000;
 const JOBS_DIR_NAME = "jobs";
 const TICKETS_DIR_NAME = "tickets";
 const WORKTREES_DIR_NAME = "worktrees";
@@ -119,6 +122,15 @@ export function ensureStateDir(cwd) {
 export function withStateLock(cwd, fn) {
   ensureStateDir(cwd);
   return withFileLock(path.join(resolveStateDir(cwd), LOCK_FILE_NAME), fn);
+}
+
+/**
+ * One holder per workspace, whatever the ticket: integrating reads the whole checkout, merges, and
+ * writes it back, so two integrations at once would each undo what the other wrote. Held for much
+ * longer than the state lock, which may be taken inside it, never the other way round.
+ */
+export function withIntegrationLock(cwd, fn) {
+  return withFileLock(path.join(resolveStateDir(cwd), INTEGRATION_LOCK_FILE_NAME), fn, { timeoutMs: INTEGRATION_LOCK_TIMEOUT_MS });
 }
 
 function normalizeState(parsed) {

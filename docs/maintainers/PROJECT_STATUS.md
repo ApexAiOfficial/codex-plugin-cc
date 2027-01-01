@@ -45,7 +45,7 @@ Per-repository state lives under `$CLAUDE_PLUGIN_DATA/state/<repo-slug>-<hash>/`
 - Structured work reports with a blocker protocol, and outcome classes (`completed`, `partial`, `blocked`, `failed`, `unstructured`, `quota`, `transient`, `context-window`, `auth`, `worker-lost`, `cancelled`).
 - Evidence the controller collects independently of Codex: before/after tree snapshots, attribution of changes, ownership violations, claimed-vs-observed verification, and a command trace with drill-down.
 - `verify` runs acceptance commands outside the sandbox and records the result; `followup` attaches the failing output automatically.
-- Worktree isolation: the base is a snapshot of the lead's dirty tree, dependency dirs are symlinked, integration is a per-file three-way merge that is atomic on conflict and never touches the index, and cleanup refuses paths outside the worktrees root and never follows symlinks.
+- Worktree isolation: the base is a snapshot of the lead's dirty tree, dependency dirs are symlinked, integration is a per-file three-way merge that is atomic on conflict, never touches the index, and runs one at a time per repository, and cleanup refuses paths outside the worktrees root and never follows symlinks.
 - Scratch worktrees for investigate/review tickets: writable, disposable, never integrated.
 - Mid-flight steering and graceful cancel (interrupt through the worker, then an identity-checked kill; "cancelled" only once the end is proven, `scripts/lib/job-cancel.mjs`).
 - Completion signaling in three layers: plugin monitor, then a background `wait`, then a Stop-hook nudge. Compaction resilience comes from the SessionStart ledger.
@@ -59,7 +59,7 @@ Per-repository state lives under `$CLAUDE_PLUGIN_DATA/state/<repo-slug>-<hash>/`
   - an explicit per-turn sandbox policy on every turn
   - retry-aware turn errors
 - Ticket continuity when a Codex thread cannot be resumed: a fresh thread with a handoff of earlier turns (recorded in `threadHistory`), plus `CODEX_COMPANION_CODEX_BIN`.
-- Worktree integration is symlink-safe and transactional: journaled, rolled back on failure, and recovered after a crash without overwriting lead edits made since.
+- Worktree integration is symlink-safe and transactional: journaled, rolled back on failure, and recovered after a killed process. Files the lead changed meanwhile are detected and left alone, except in the instant between the last comparison and the rename (see the runbook).
 - `doctor` / `/codex:doctor`: a read-only runtime health diagnostic (the only new public command).
 - Stale-lock recovery serialized through a recovery gate. This fixes a reproduced race that admitted multiple lock holders.
 - Linux is the reference platform (decision from the `linux-platform` investigation): capability-detected enhancements with portable fallbacks.

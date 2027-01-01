@@ -297,6 +297,17 @@ test("a dead running job is flagged exactly as worker-lost reconciliation would"
   assert.equal(JSON.parse(fs.readFileSync(path.join(ctx.stateDir, "state.json"), "utf8")).jobs[0].status, "running");
 }));
 
+test("an integration lock left by a dead process and its abandoned recovery gate are findings", async () => withWorkspace(async (ctx) => {
+  writeState(ctx.stateDir);
+  const owner = JSON.stringify({ pid: 2147483647, token: "dead" });
+  fs.writeFileSync(path.join(ctx.stateDir, "integrate.lock"), owner);
+  fs.writeFileSync(path.join(ctx.stateDir, "integrate.lock.recover"), owner);
+  const report = await doctor(ctx);
+  assert.match(finding(report, "state-lock").summary, /^integrate\.lock holder \d+ is gone/);
+  assert.equal(finding(report, "lock-recovery-gate").status, "FAIL");
+  assert.equal(report.ok, false);
+}));
+
 test("runtime skew, stale locks, inconsistent tickets, missing worktrees, and closed refs are structured findings", async () => withWorkspace(async (ctx) => {
   writeState(ctx.stateDir);
   fs.mkdirSync(path.join(ctx.env.HOME, ".codex"), { recursive: true });

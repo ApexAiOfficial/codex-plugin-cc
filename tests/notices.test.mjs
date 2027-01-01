@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 // Apache-2.0 4(b): every upstream file this fork modified carries a notice saying
@@ -72,5 +73,20 @@ test("the plugin's NOTICE lists the same plugin files as the repository's NOTICE
 test("every code file that opens with the change notice is listed in NOTICE", () => {
   const listed = new Set(rootList());
   const unlisted = codeFiles().filter((relativePath) => opensWithHeader(relativePath) && !listed.has(relativePath));
+  assert.deepEqual(unlisted, []);
+});
+
+// The lists themselves can only be checked against upstream's own commit, which a shallow CI
+// checkout does not have: run the suite in a full clone before a release.
+const UPSTREAM_COMMIT = "db52e28f4d9ded852ab3942cea316258ae4ef346";
+const git = (...args) => spawnSync("git", args, { cwd: ROOT, encoding: "utf8", windowsHide: true });
+const hasUpstream = git("cat-file", "-e", `${UPSTREAM_COMMIT}^{commit}`).status === 0;
+
+test("every modified upstream file is listed in NOTICE", { skip: hasUpstream ? false : "upstream's commit is not in this clone" }, () => {
+  const diff = git("diff", "--name-only", "--diff-filter=MT", "--no-renames", UPSTREAM_COMMIT, "--");
+  assert.equal(diff.status, 0, diff.stderr);
+  const listed = new Set(rootList());
+  // The notices are where the modification is declared; they do not list themselves.
+  const unlisted = diff.stdout.split("\n").filter((file) => file && file !== "NOTICE" && file !== "plugins/codex/NOTICE" && !listed.has(file));
   assert.deepEqual(unlisted, []);
 });

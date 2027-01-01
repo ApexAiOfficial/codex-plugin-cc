@@ -237,9 +237,14 @@ export async function withFileLockAsync(lockPath, fn, options = {}) {
   asyncHeldLocks.set(lockPath, token);
   try {
     fs.writeSync(fd, JSON.stringify({ pid: process.pid, marker: getProcessStartMarker(process.pid), token, acquiredAt: new Date().toISOString() }));
-  } finally {
+  } catch (error) {
+    // As in withFileLock: a lock without an owner record would block everyone until it is stale.
+    asyncHeldLocks.delete(lockPath);
     fs.closeSync(fd);
+    fs.rmSync(lockPath, { force: true });
+    throw error;
   }
+  fs.closeSync(fd);
   try {
     return await fn();
   } finally {
@@ -252,9 +257,11 @@ export async function withFileLockAsync(lockPath, fn, options = {}) {
   }
 }
 
-function renameWithRetry(source, target) {
+/** Rename over `target`; `beforeAttempt` runs directly before every attempt and may throw to stop it. */
+export function renameWithRetry(source, target, beforeAttempt = null) {
   let lastError = null;
   for (let attempt = 0; attempt < 20; attempt += 1) {
+    beforeAttempt?.();
     try {
       fs.renameSync(source, target);
       return;

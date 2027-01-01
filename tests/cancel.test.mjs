@@ -881,13 +881,15 @@ test("a job that completes while the cancel is under way keeps its result and is
     { args: [dir, path.join(resolveStateDir(dir), "jobs", "task-racing.json"), pathToFileURL(path.join(SCRIPTS, "lib", "state.mjs")).href] }
   );
   seedJobs(dir, { id: "task-racing", control: true, pid: worker.pid, pidMarker: worker.marker });
-  const first = companion(["cancel", "task-racing"], { cwd: dir });
-  for (const outcome of await Promise.all([first, companion(["cancel", "task-racing"], { cwd: dir })])) {
-    // The later one may find that it had ended before it began.
+  const outcomes = await Promise.all([companion(["cancel", "task-racing"], { cwd: dir }), companion(["cancel", "task-racing"], { cwd: dir })]);
+  for (const outcome of outcomes) {
+    // Either may come later, whichever was started first, and find that it had ended before it began.
     assert.match(outcome.stdout, /(Not cancelled: task-racing ended by itself first|Nothing to cancel: task-racing had already ended) \(completed\)\./, outcome.stderr);
   }
-  assert.equal((await first).status, 0, (await first).stderr);
-  assert.match((await first).stdout, /Not cancelled: [\s\S]*codex:result task-racing/);
+  // The job ends only once a cancel has asked for it, so at least one saw it end.
+  const asked = outcomes.find((outcome) => outcome.status === 0);
+  assert.ok(asked, outcomes.map((outcome) => outcome.stderr).join("\n"));
+  assert.match(asked.stdout, /Not cancelled: [\s\S]*codex:result task-racing/);
   assert.equal(readJob(dir, "task-racing").rendered, "the result");
 });
 

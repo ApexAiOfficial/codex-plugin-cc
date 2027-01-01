@@ -443,9 +443,9 @@ export async function collectDoctorReport(cwd, options = {}) {
     quarantines.length ? `Inspect and remove obsolete ${stateFile}.corrupt-* files after confirming job history.` : "No action needed.",
     { paths: quarantines }
   );
-  const locks = ["state.lock", "broker.lock"].map((name) => inspectLock(path.join(stateDir, name))).filter(Boolean);
+  const locks = ["state.lock", "broker.lock", "integrate.lock"].map((name) => inspectLock(path.join(stateDir, name))).filter(Boolean);
   if (locks.length === 0) {
-    report.add("OK", "state-locks", "No state.lock or broker.lock files are present.", "No action needed.", { locks: [] });
+    report.add("OK", "state-locks", "No state.lock, broker.lock, or integrate.lock files are present.", "No action needed.", { locks: [] });
   } else {
     for (const lock of locks) {
       const label = `${path.basename(lock.path)} holder ${lock.pid ?? "unknown"} is ${lock.identity}`;
@@ -463,7 +463,7 @@ export async function collectDoctorReport(cwd, options = {}) {
 
   // Stale-lock recovery is serialized through <lock>.recover; a gate abandoned by a dead process
   // makes every later state update fail closed until it is removed.
-  for (const name of ["state.lock.recover", "broker.lock.recover"]) {
+  for (const name of ["state.lock.recover", "broker.lock.recover", "integrate.lock.recover"]) {
     const gate = inspectLock(path.join(stateDir, name));
     if (!gate) {
       continue;

@@ -110,6 +110,15 @@ test("reportedPathsRelativeTo maps paths, move targets, and paths outside the wo
   assert.deepEqual(reportedPathsRelativeTo(workdir), []);
 });
 
+test("reportedPathsRelativeTo keeps names that only start with two dots inside the workdir", () => {
+  const workdir = path.resolve(path.sep, "work", "repo");
+  const changes = [path.join(workdir, "..foo", "a.js"), path.join(workdir, "..env"), "..bar", path.resolve(workdir, "..", "outside.js")];
+  assert.deepEqual(
+    reportedPathsRelativeTo(workdir, [{ changes: changes.map((filePath) => ({ path: filePath, kind: {} })) }]),
+    ["..bar", "..env", "..foo/a.js", path.resolve(workdir, "..", "outside.js").replace(/\\/g, "/")].sort()
+  );
+});
+
 test("crossCheckVerificationClaims classifies observed results and ignores not_run claims", () => {
   const claims = crossCheckVerificationClaims(
     {
