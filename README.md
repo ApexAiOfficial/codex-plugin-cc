@@ -411,6 +411,6 @@ If you need to point the built-in OpenAI provider at a different endpoint, set `
 
 ## Maintenance, license and credit
 
-This fork is maintained by [ApexAiOfficial](https://github.com/ApexAiOfficial). Report bugs and ask questions in [Issues](https://github.com/ApexAiOfficial/codex-plugin-cc/issues); pull requests are welcome. Maintainer notes (project status, the runbook, checkpoint records) are in [`docs/maintainers/`](./docs/maintainers/).
+This fork is maintained by [ApexAiOfficial](https://github.com/ApexAiOfficial). Report bugs and ask questions in [Issues](https://github.com/ApexAiOfficial/codex-plugin-cc/issues); pull requests are welcome. Report a security problem privately, as [`SECURITY.md`](./SECURITY.md) says. Maintainer notes (project status, the runbook, checkpoint records) are in [`docs/maintainers/`](./docs/maintainers/).
 
 The plugin was created by OpenAI and is licensed under the [Apache License 2.0](./LICENSE); see [`NOTICE`](./NOTICE). OpenAI and Codex are trademarks of OpenAI; this fork uses the names only to say what it works with.
