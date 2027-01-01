@@ -38,6 +38,16 @@ This audit checks open issues and PRs on [openai/codex-plugin-cc](https://github
 | #638 (GPT-5.6 models, efforts, prompting) | **Solved differently.** Nothing is hardcoded. On Codex 0.156.1, `model/list` reports the models (currently gpt-6-astra/sol/luna, gpt-5.6-*, gpt-5.5) and each model's efforts, up to `ultra`. `preflight` shows them, and ticket `--model`/`--effort` are validated against them before a turn runs. The stock `task` path is unchanged. |
 | #586 (sharded parallel review) | **Not adopted.** Its workarounds (staggered launches, supervision) exist because of the substrate defects fixed above; tickets cover parallel review generically. |
 
+## Fixed in 1.1.6
+
+How a run ends, and what integrating a ticket may overwrite. The cases about integration were found by reading the fork's own 1.1.5 code, not in an upstream report; the changelog lists them.
+
+| Upstream | Defect in 1.1.5 | Disposition | Evidence and fork change | Commit |
+| --- | --- | --- | --- | --- |
+| #826 | A turn was completed 250 ms after its final answer, also when Codex went on working in the same turn | **Fixed** | The plugin asks the app-server (`thread/read`) and completes the turn only when that says it has ended. Codex keeps no turn list for the temporary threads that reviews run in, so there the thread's own status decides. Tests: more work after a final answer, and an end whose event is lost. | `v1.1.6` |
+
+Found on the way: reviews without a verdict and tasks without a final answer were recorded as completed.
+
 ## Fixed in 1.1.5
 
 Cancellation: what is stopped, and what is said about it. The list is group 7 of an outside audit of the fork's 1.1.0 code (17 upstream reports) plus #881, each checked again in the 1.1.4 code. Every case was first run on 1.1.4 against real processes. 1.1.5 was squash-merged, so these rows cite the release tag.
