@@ -17,7 +17,7 @@ Inside a Claude session with the fork loaded, `$CODEX_COMPANION` is exported aut
 cx doctor          # or /codex:doctor in Claude; read-only, exit 1 on any FAIL
 ```
 
-It reports Codex version skew, state, lock and recovery-gate files, broker health, worker liveness and heartbeats, ticket consistency, and worktree, journal, and ref leftovers. Each finding comes with a fix hint. It never changes anything; this was pressure-tested against injected faults, and state files stayed byte-identical. An abandoned `*.lock.recover` gate is a FAIL: remove it once no companion process is running.
+It reports Codex version skew, state, lock and recovery-gate files, broker health, worker liveness and heartbeats, ticket consistency, and worktree, journal, and ref leftovers. Each finding comes with a fix hint. It never changes anything; this was pressure-tested against injected faults, and state files stayed byte-identical. An abandoned `*.lock.recover` gate is a FAIL: see "A lock recovery gate is abandoned" below.
 
 ## Validate a change [real]
 
@@ -138,9 +138,17 @@ Parallel tickets share one allowance, and a stronger model or a higher effort us
 
 ## Interrupted integration [test]
 
-If `integrate` was killed mid-way, a `<worktree>.integration-journal/` directory remains. Do not delete it. Rerun `cx integrate <ticket>`: it restores the files the interrupted run wrote, then integrates again. If it refuses with "paths changed after the interrupted integration", you edited those files since. Resolve them by hand, then rerun. A conflict in normal integration writes nothing: resolve from the worktree, or `followup` with instructions.
+If `integrate` was killed mid-way, a `<worktree>.integration-journal/` directory remains. Do not delete it. Rerun `cx integrate <ticket>`: it puts back the files the interrupted run had changed, then integrates again. Each file is written beside its target (`.codex-integrate-<hash>.tmp`) and renamed over it, so a kill leaves the old version or the new one, and the rerun removes a leftover temporary file. (Only on Windows a link is removed first; recovery there accepts that the target is missing.) A journal without `manifest.json` means that nothing was applied, or that everything was finished or undone: the rerun discards it, unless it holds files that `integrate` does not write. The journal protects against a killed process. Nothing is flushed to disk explicitly, so it makes no promise about a power cut.
 
-Integrations into one repository run one at a time, under `integrate.lock` in the state dir; `delegate --isolation worktree` takes it too while it copies the checkout. A waiting command gives up after two minutes and names the pid that holds the lock. The lock of a dead holder is taken over by the next command.
+"Refusing to overwrite paths changed after the interrupted integration" means that those files differ both from their earlier state and from what integration wrote (content, type, or mode; the mode only where Git tracks it, never on Windows). They are left alone, all others are put back, and the journal is kept. Either give each named file one of those two states and rerun, or keep your version: copy what you need from the journal (`manifest.json` maps each path to its `state.dataFile`), remove the journal directory, and rerun. Remove it only if the message says "Everything else was put back".
+
+A conflict in normal integration writes nothing: resolve from the worktree, or `followup` with instructions.
+
+What `integrate` does about others who write in the checkout at the same time:
+
+- **Another `integrate`:** one runs at a time per repository, under `integrate.lock` in the state dir. `delegate --isolation worktree` takes the lock too while it copies the checkout. A waiting command gives up after two minutes and names the pid that holds the lock. The next command takes over the lock of a dead holder, except when a recovery gate was abandoned (see below).
+- **A shared write ticket:** `integrate` refuses while its turn runs, while its cancel is unconfirmed, or while the Codex process of a lost worker may still run, if it declared no ownership or owns a file that is to be integrated. Otherwise it goes on with a note, because ownership is a declaration that nothing enforces. A turn of such a ticket takes `integrate.lock` to start, so none starts during an integration.
+- **Anyone else** (you, an editor, `/codex:rescue`): nothing stops them. Each target is compared with the state the merge was made from, directly before it is replaced or deleted. If it changed, the integration stops and undoes what it had written. A save between that comparison and the rename is overwritten without notice, and so is one by a program that keeps the old file open and writes to it later. The gap is short, but it includes reading the file, so it is longer for a large one. Node has no file system call that closes it.
 
 ## Broker trouble [real]
 
@@ -214,7 +222,18 @@ Checking out `main` returns the plugin source to upstream behavior. The installe
 
 ## A lock recovery gate is abandoned [test]
 
-Symptom: every companion command fails with `Lock recovery gate …state.lock.recover was abandoned…`, and `doctor` reports a FAIL. This happens only if a process dies inside the sub-millisecond window while it breaks a stale lock, or if its pid was reused after a reboot. Fix: confirm that no companion process is running (`ps -eo pid,cmd | grep codex-companion`), then remove the named `.recover` file. The gate is never removed automatically; guessing there could admit two lock holders.
+A process that finds the lock of a dead holder creates `<lock>.recover` for the moment in which it removes that lock. If it dies in exactly that moment, the gate stays. It is never removed automatically, on purpose: guessing there could admit two lock holders.
+
+Symptom: while the dead holder's lock is still there too, every command that needs it fails with `Lock recovery gate …<lock>.recover was abandoned by …; remove it once no Codex companion process is running.` Which commands those are depends on the lock:
+
+- `state.lock`: every command that changes state, so nearly all of them.
+- `integrate.lock`: `integrate`, `delegate --isolation worktree`, and each new turn of a shared write ticket.
+- `broker.lock`: the foreground commands that use the shared runtime.
+- `tickets/<ticket>.op.lock`: `followup`, `integrate` and `close` of that ticket.
+
+`doctor` reports a FAIL for the first three. It does not look at the gate of a single ticket. If the process died before it wrote its pid into the gate, nothing proves that the gate is abandoned: commands then wait and end with `Timed out after … waiting for …` (for `broker.lock` they go on without the shared runtime), and `doctor` shows a WARN with the pid `unknown`.
+
+Fix: confirm that no companion process is running (`ps -eo pid,cmd | grep codex-companion`), then remove the `.recover` file. Leave the lock itself: the next command takes it over.
 
 ## Never delete while work is active
 

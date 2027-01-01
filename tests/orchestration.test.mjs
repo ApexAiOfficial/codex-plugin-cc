@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
+import { getProcessStartMarker } from "../plugins/codex/scripts/lib/process.mjs";
 import { resolveJobFile, resolveStateDir, resolveStateFile, resolveTicketFile } from "../plugins/codex/scripts/lib/state.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -798,6 +799,57 @@ test("two tickets integrated at the same time both land in full", async () => {
   const incomplete = names.filter((name) => fs.readFileSync(path.join(ctx.repo, "src", name), "utf8") !== body("first (top)", "last (bottom)"));
   assert.deepEqual(incomplete, [], `${incomplete.length} of ${names.length} files lost one side`);
   assert.equal(fs.existsSync(lockPath), false, "the lock is released");
+});
+
+test("integrate refuses while a shared ticket may be writing the same files", async () => {
+  const ctx = setupRepo();
+  const at = { cwd: ctx.repo, env: ctx.env };
+  delegateAndWait(ctx, ["--ticket", "iso", "--isolation", "worktree", "Edit.\nFAKE_WRITE src/new.js codex"]);
+  const assertRefused = (why) => {
+    const refused = companion(["integrate", "iso"], at);
+    assert.notEqual(refused.status, 0);
+    assert.match(refused.stderr, new RegExp(`Ticket shared may still be writing in your checkout and ${why}`));
+    assert.equal(fs.existsSync(path.join(ctx.repo, "src", "new.js")), false);
+    assert.equal(readTicketRecord(ctx.repo, "iso").state, "needs-review");
+  };
+
+  companionJson(["delegate", "--ticket", "shared", "Long.\nFAKE_SLOW"], at);
+  assertRefused("declared no ownership");
+  companion(["cancel", "shared"], at);
+
+  // The turn is over for the plugin, but the Codex process that its lost worker had started still runs.
+  const ticket = readTicketRecord(ctx.repo, "shared");
+  const jobFile = resolveJobFile(ctx.repo, ticket.lastJobId);
+  const job = JSON.parse(fs.readFileSync(jobFile, "utf8"));
+  const left = { status: "failed", failureKind: "worker-lost", appServerPid: process.pid, appServerMarker: getProcessStartMarker(process.pid) };
+  fs.writeFileSync(jobFile, JSON.stringify({ ...job, ...left }));
+  const declare = (owns) => fs.writeFileSync(resolveTicketFile(ctx.repo, "shared"), JSON.stringify({ ...ticket, owns }));
+  declare(["src/"]);
+  assertRefused("owns src/new\\.js");
+
+  declare(["docs/"]);
+  const integrated = companionJson(["integrate", "iso"], at);
+  assert.equal(integrated.applied, true);
+  assert.match(integrated.notes.join("\n"), /Ticket shared may still have been writing in your checkout/);
+  assert.equal(fs.readFileSync(path.join(ctx.repo, "src", "new.js"), "utf8").trim(), "codex");
+});
+
+test("a shared write turn does not start while an integration is writing", async () => {
+  const ctx = setupRepo();
+  const lockPath = path.join(resolveStateDir(ctx.repo), "integrate.lock");
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, token: "integrating" }));
+  const waiting = companionAsync(["delegate", "--ticket", "writer", "--json", "Edit."], ctx);
+  // A read-only ticket does not wait, so by the time it has started, the other one would have too.
+  companionJson(["delegate", "--ticket", "reader", "--read-only", "Look."], { cwd: ctx.repo, env: ctx.env });
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  assert.equal(fs.existsSync(resolveTicketFile(ctx.repo, "writer")), false);
+  fs.rmSync(lockPath);
+  const started = await waiting;
+  assert.equal(started.code, 0, started.stderr);
+  for (const id of ["reader", "writer"]) {
+    companionJson(["wait", id, "--timeout-ms", "20000"], { cwd: ctx.repo, env: ctx.env });
+  }
 });
 
 // ------------------------------------------------------------------------------------------

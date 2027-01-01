@@ -257,9 +257,11 @@ export async function withFileLockAsync(lockPath, fn, options = {}) {
   }
 }
 
-function renameWithRetry(source, target) {
+/** Rename over `target`; `beforeAttempt` runs directly before every attempt and may throw to stop it. */
+export function renameWithRetry(source, target, beforeAttempt = null) {
   let lastError = null;
   for (let attempt = 0; attempt < 20; attempt += 1) {
+    beforeAttempt?.();
     try {
       fs.renameSync(source, target);
       return;

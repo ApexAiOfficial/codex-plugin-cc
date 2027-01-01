@@ -59,7 +59,7 @@ Per-repository state lives under `$CLAUDE_PLUGIN_DATA/state/<repo-slug>-<hash>/`
   - an explicit per-turn sandbox policy on every turn
   - retry-aware turn errors
 - Ticket continuity when a Codex thread cannot be resumed: a fresh thread with a handoff of earlier turns (recorded in `threadHistory`), plus `CODEX_COMPANION_CODEX_BIN`.
-- Worktree integration is symlink-safe and transactional: journaled, rolled back on failure, and recovered after a crash without overwriting lead edits made since.
+- Worktree integration is symlink-safe and transactional: journaled, rolled back on failure, and recovered after a killed process. Files the lead changed meanwhile are detected and left alone, except in the instant between the last comparison and the rename (see the runbook).
 - `doctor` / `/codex:doctor`: a read-only runtime health diagnostic (the only new public command).
 - Stale-lock recovery serialized through a recovery gate. This fixes a reproduced race that admitted multiple lock holders.
 - Linux is the reference platform (decision from the `linux-platform` investigation): capability-detected enhancements with portable fallbacks.

@@ -54,7 +54,7 @@ Mechanical acceptance checks. It runs `--accept` commands (unless `--no-run`; `-
 
 ## integrate <ticket>
 
-Worktree tickets only. Per-file three-way merge (base = last integration point, ours = checkout, theirs = worktree) written to the working tree only; the index is untouched. Aborts with nothing written on any conflict (exit code 2). `--allow-conflicts` writes conflict markers into text files and lists them, but still aborts if any conflict cannot be expressed as markers: a binary file, a symlink, delete against modify, or a mode. One integration runs at a time per repository. Notes when HEAD moved since the ticket started. Re-integrating after a followup applies only the new delta.
+Worktree tickets only. Per-file three-way merge (base = last integration point, ours = checkout, theirs = worktree) written to the working tree only; the index is untouched. Aborts with nothing written on any conflict (exit code 2). `--allow-conflicts` writes conflict markers into text files and lists them, but still aborts if any conflict cannot be expressed as markers: a binary file, a symlink, delete against modify, or a mode. One integration runs at a time per repository. Refused (exit code 1) while a shared write ticket is running that declared no ownership or owns one of the files; with other ownership declared it goes on with a note. Stops and undoes what it wrote if a file changes in the checkout meanwhile. Notes when HEAD moved since the ticket started. Re-integrating after a followup applies only the new delta.
 
 ## close <ticket> --accepted|--rejected|--abandoned
 

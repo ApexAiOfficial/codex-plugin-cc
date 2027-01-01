@@ -50,6 +50,7 @@ import {
   appendLogLine,
   createJobLogFile,
   createJobRecord,
+  jobLeftovers,
   LAUNCH_GRACE_MS,
   nowIso,
   readJobHeartbeatAgeMs,
@@ -297,9 +298,13 @@ export function syncTicket(workspaceRoot, ticket) {
   return finalizeTicketTurn(workspaceRoot, ticket.id, job);
 }
 
+function openCancelProblem(workspaceRoot, ticket) {
+  return (ticket.lastJobId && readStoredJob(workspaceRoot, ticket.lastJobId)?.cancelProblem) || null;
+}
+
 /** While the cancel of a ticket's last turn is open, that turn may still write; nothing may build on it. */
 function assertNoOpenCancel(workspaceRoot, ticket) {
-  const problem = ticket.lastJobId ? readStoredJob(workspaceRoot, ticket.lastJobId)?.cancelProblem : null;
+  const problem = openCancelProblem(workspaceRoot, ticket);
   if (problem) {
     throw new Error(`The last turn of ${ticket.id} may still be running: ${problem.detail}. Run \`cancel ${ticket.id}\` again first.`);
   }
@@ -339,7 +344,11 @@ function launchTicketTurn(workspaceRoot, ticketId, { feedback = null, attachVeri
   const title = `Codex ticket ${ticketId}`;
   let job;
   let ticket;
-  withStateLock(workspaceRoot, () => {
+  const { isolation, sandbox } = create ?? readTicket(workspaceRoot, ticketId) ?? {};
+  // A turn that writes in the lead's checkout never starts in the middle of an integration, so the
+  // look at running turns that integrate takes first (checkSharedWriters) stays true while it writes.
+  const withCheckout = isolation === "shared" && sandbox?.write ? withIntegrationLock : (_cwd, fn) => fn();
+  withCheckout(workspaceRoot, () => withStateLock(workspaceRoot, () => {
     const current = create ? null : readTicket(workspaceRoot, ticketId);
     if (create) {
       if (readTicket(workspaceRoot, ticketId)) {
@@ -386,7 +395,7 @@ function launchTicketTurn(workspaceRoot, ticketId, { feedback = null, attachVeri
         record.turns.push(turnEntry);
       });
     }
-  });
+  }));
 
   try {
     spawnDetachedWorker({ scriptPath: ctx.scriptPath, cwd: workspaceRoot, job });
@@ -1103,6 +1112,44 @@ async function handleIntegrate(argv, ctx) {
   );
 }
 
+/** Whether Codex may be writing for this ticket now: its turn runs, or something of its last turn may have outlived it. */
+function mayStillWrite(workspaceRoot, ticket) {
+  if (ticket.state === "running" || openCancelProblem(workspaceRoot, ticket)) {
+    return true;
+  }
+  const lastJob = readStoredJob(workspaceRoot, ticket.lastJobId);
+  return lastJob?.failureKind === "worker-lost" && Boolean(jobLeftovers(lastJob).server);
+}
+
+/**
+ * A shared ticket writes in the same checkout without the integration lock: Codex could save an older
+ * version of a file over the integrated one. Refuse while such a turn runs, unless the ownership it
+ * declared covers none of the files to integrate. Ownership is a declaration, not a barrier, so that
+ * case gets a note.
+ */
+function checkSharedWriters(workspaceRoot, ticket) {
+  const writers = reconcileWorkspace(workspaceRoot).filter(
+    (other) => other.isolation === "shared" && other.sandbox?.write && mayStillWrite(workspaceRoot, other)
+  );
+  if (writers.length === 0) {
+    return [];
+  }
+  const paths = collectWorktreeChanges(ticket.worktree).changes.map((change) => change.path);
+  for (const writer of writers) {
+    const isOwned = writer.owns?.length ? compileOwnership(writer.owns) : () => true;
+    const shared = paths.filter(isOwned);
+    if (shared.length > 0) {
+      const why = writer.owns?.length ? `owns ${shared.join(", ")}` : "declared no ownership, so it may write any file";
+      throw new Error(
+        `Ticket ${writer.id} may still be writing in your checkout and ${why}. Nothing was integrated. Wait for it (\`wait ${writer.id}\`) or cancel it, then run integrate again.`
+      );
+    }
+  }
+  return writers.map(
+    (writer) => `Ticket ${writer.id} may still have been writing in your checkout. It declared ownership of other files only (${writer.owns.join(", ")}); check that it kept to them.`
+  );
+}
+
 function integrateTicket(workspaceRoot, ticket, options, ctx) {
   if (ticket.isolation !== "worktree" || !ticket.worktree) {
     throw new Error(`Ticket ${ticket.id} worked directly in your checkout; there is nothing to integrate.`);
@@ -1120,6 +1167,7 @@ function integrateTicket(workspaceRoot, ticket, options, ctx) {
     throw new Error(`The worktree for ${ticket.id} no longer exists at ${ticket.workdir}.`);
   }
   assertNoOpenCancel(workspaceRoot, ticket);
+  const notes = checkSharedWriters(workspaceRoot, ticket);
   const headNow = readHead(workspaceRoot);
   const result = integrateWorktree({
     repoRoot: workspaceRoot,
@@ -1137,7 +1185,6 @@ function integrateTicket(workspaceRoot, ticket, options, ctx) {
       ];
     });
   }
-  const notes = [];
   if (ticket.worktree.baseHead && headNow && ticket.worktree.baseHead !== headNow) {
     notes.push(`Your HEAD moved since this ticket started (${ticket.worktree.baseHead.slice(0, 10)} → ${headNow.slice(0, 10)}); the merge is per-file, so re-run combined validation.`);
   }
