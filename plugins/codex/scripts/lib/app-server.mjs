@@ -46,6 +46,9 @@ const CLOSE_DEADLINE_MS = 4000;
 const CLOSE_DESCENDANT_GRACE_MS = 1000;
 // Windows only: the time for PowerShell to list those processes, and to verify them again.
 const CLOSE_LIST_MS = 3000;
+// How long the app-server's own exit may take to arrive after a write to it failed. The exit says
+// more than the failed write, so it is the reason given if it comes in time.
+const WRITE_FAILED_EXIT_MS = 1000;
 // How long a broker connection may take to close before it is cut.
 const BROKER_CLOSE_MS = 1000;
 
@@ -302,6 +305,13 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
               `codex app-server exited unexpectedly (${signal ? `signal ${signal}` : `exit ${code}`}).${stderr ? `\n${stderr}` : ""}`
             );
       this.handleExit(detail);
+    });
+
+    // Without a listener, a write to an app-server that has just died ends this whole process.
+    this.proc.stdin.on("error", (error) => {
+      setTimeout(() => {
+        this.handleExit(createProtocolError(`codex app-server no longer reads its input (${error.code ?? error.message}).`));
+      }, WRITE_FAILED_EXIT_MS);
     });
 
     this.readline = readline.createInterface({ input: this.proc.stdout });

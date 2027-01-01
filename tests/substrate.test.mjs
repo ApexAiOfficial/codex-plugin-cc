@@ -112,6 +112,28 @@ test("a turn fails fast when the app-server dies mid-turn", () =>
     assert.ok(Date.now() - started < 5000);
   }));
 
+// What Node reports when the other end of a pipe is gone.
+const brokenPipe = () => Object.assign(new Error("write EPIPE"), { code: "EPIPE", syscall: "write" });
+
+test("a failed write to the app-server fails the request, not the whole command", () =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "hang-thread-start", CODEX_COMPANION_RPC_TIMEOUT_MS: "0" }, async () => {
+    const client = await CodexAppServerClient.connect(repo(), { disableBroker: true });
+    const unanswered = client.request("thread/start", {});
+    client.proc.stdin.emit("error", brokenPipe());
+    await assert.rejects(unanswered, /no longer reads its input \(EPIPE\)/);
+    await client.close();
+  }));
+
+test("when the app-server's end follows a failed write, the end is the reason given", () =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "exit-mid-turn", CODEX_COMPANION_RPC_TIMEOUT_MS: "0" }, async () => {
+    const client = await CodexAppServerClient.connect(repo(), { disableBroker: true });
+    const { thread } = await client.request("thread/start", {});
+    await client.request("turn/start", { threadId: thread.id, input: [] });
+    client.proc.stdin.destroy(brokenPipe());
+    await assert.rejects(client.request("thread/read", { threadId: thread.id }), /exited unexpectedly \(exit 3\)/);
+    await client.close();
+  }));
+
 test("a turn whose completion event is lost is recovered from the thread record", () =>
   withEnv({ FAKE_SUBSTRATE_MODE: "lost-completion", CODEX_COMPANION_TURN_PROBE_MS: "300" }, async () => {
     const result = await runAppServerTurn(repo(), { prompt: "work", persistThread: true, disableBroker: true });
