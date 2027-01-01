@@ -309,8 +309,9 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
 
     // Without a listener, a write to an app-server that has just died ends this whole process.
     this.proc.stdin.on("error", (error) => {
+      const reason = /** @type {NodeJS.ErrnoException} */ (error).code ?? error.message;
       setTimeout(() => {
-        this.handleExit(createProtocolError(`codex app-server no longer reads its input (${error.code ?? error.message}).`));
+        this.handleExit(createProtocolError(`codex app-server no longer reads its input (${reason}).`));
       }, WRITE_FAILED_EXIT_MS);
     });
 
