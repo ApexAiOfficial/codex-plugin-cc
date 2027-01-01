@@ -375,10 +375,18 @@ export function renderIntegration(ticket, result, { companion }) {
     for (const conflict of result.conflicts) {
       lines.push(`- CONFLICT ${conflict.path}: ${conflict.reason}`);
     }
-    lines.push(
-      "Options: resolve by hand from the worktree, send the ticket back with instructions to adapt to your changes,",
-      `or rerun with \`--allow-conflicts\` to write conflict markers into your checkout.`
-    );
+    if (result.unmergeable?.length) {
+      lines.push(
+        `Conflict markers cannot express ${result.unmergeable.length} of these, so \`--allow-conflicts\` does not apply them either: ${listFiles(result.unmergeable)}`,
+        `Options: for each of them decide which version wins and make both sides the same (Codex's is in ${ticket.workdir}), then integrate again,`,
+        "or send the ticket back with instructions to adapt to your changes."
+      );
+    } else {
+      lines.push(
+        "Options: resolve by hand from the worktree, send the ticket back with instructions to adapt to your changes,",
+        `or rerun with \`--allow-conflicts\` to write conflict markers into your checkout.`
+      );
+    }
     return `${lines.join("\n")}\n`;
   }
   const written = result.files.filter((file) => file.action !== "unchanged");
@@ -386,7 +394,10 @@ export function renderIntegration(ticket, result, { companion }) {
   for (const file of written) {
     lines.push(`- ${file.action === "delete" ? "deleted" : file.status === "merged" ? "merged" : file.status === "conflict" ? "CONFLICT MARKERS" : "written"} ${file.path}`);
   }
-  lines.push(`Next: run combined validation, then \`node ${companion} close ${ticket.id} --accepted --reason "…"\`.`);
+  for (const conflict of result.conflicts) {
+    lines.push(`- CONFLICT ${conflict.path}: ${conflict.reason}`);
+  }
+  lines.push(`Next: ${result.conflicts.length ? "resolve the conflict markers, " : ""}run combined validation, then \`node ${companion} close ${ticket.id} --accepted --reason "…"\`.`);
   return `${lines.join("\n")}\n`;
 }
 

@@ -143,7 +143,8 @@ export function reportedPathsRelativeTo(workdir, fileChanges) {
         }
         const absolute = path.resolve(root, candidate);
         const relative = path.relative(root, absolute);
-        if (relative && !relative.startsWith("..") && !path.isAbsolute(relative)) {
+        const outside = relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative);
+        if (relative && !outside) {
           paths.add(normalizeRepoPath(relative));
         } else {
           paths.add(normalizeRepoPath(candidate));

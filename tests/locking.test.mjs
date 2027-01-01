@@ -154,6 +154,22 @@ test("an unreadable marker for a live recovery-gate holder is not treated as rec
   }
 });
 
+test("an async lock whose owner record cannot be written is not left behind", async () => {
+  const { withFileLockAsync } = await import(LOCKING);
+  const lockPath = path.join(makeTempDir(), "broker.lock");
+  const writeSync = fs.writeSync;
+  fs.writeSync = () => {
+    throw Object.assign(new Error("simulated full disk"), { code: "ENOSPC" });
+  };
+  try {
+    await assert.rejects(withFileLockAsync(lockPath, () => assert.fail("entered without an owner record")), /simulated full disk/);
+  } finally {
+    fs.writeSync = writeSync;
+  }
+  assert.equal(fs.existsSync(lockPath), false);
+  assert.equal(await withFileLockAsync(lockPath, () => "entered", { timeoutMs: 300 }), "entered");
+});
+
 // The Windows marker is the time a process was seen, not a value that reads the same twice; compared
 // as text it would make every lock on Windows look abandoned.
 test("a live holder's lock with a Windows marker is never taken for abandoned", async () => {

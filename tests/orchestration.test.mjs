@@ -47,6 +47,17 @@ function companion(args, { cwd, env, input } = {}) {
   return result;
 }
 
+function companionAsync(args, { repo, env }) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [SCRIPT, ...args], { cwd: repo, env });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => (stdout += chunk));
+    child.stderr.on("data", (chunk) => (stderr += chunk));
+    child.on("close", (code) => resolve({ code, stdout, stderr }));
+  });
+}
+
 function companionJson(args, options) {
   const result = companion([...args, "--json"], options);
   assert.equal(result.status, 0, `${args.join(" ")} failed: ${result.stderr}${result.stdout}`);
@@ -514,6 +525,17 @@ test("a corrupt capacity file or an older Codex leaves status working and report
   assert.match(companion(["status"], { cwd: ctx.repo, env }).stdout, /Codex capacity: account limits unavailable \(Unsupported method/);
 });
 
+test("status --refresh-capacity says when the refresh failed and still shows the status", () => {
+  const ctx = setupRepo("rate-limits-unsupported");
+  const env = capacityEnv(ctx);
+  const human = companion(["status", "--refresh-capacity"], { cwd: ctx.repo, env });
+  assert.equal(human.status, 0);
+  assert.match(human.stdout, /# Codex Status/);
+  assert.match(human.stderr, /Could not refresh Codex capacity: .*Unsupported method/);
+  const json = companion(["status", "--refresh-capacity", "--json"], { cwd: ctx.repo, env });
+  assert.equal(JSON.parse(json.stdout).capacity.account.freshness.status, "unavailable");
+});
+
 test("infrastructure failures are classified separately from bad work", () => {
   const ctx = setupRepo();
   const { waited } = delegateAndWait(ctx, ["--ticket", "quota", "Anything.\nFAKE_TURN_FAIL"]);
@@ -579,6 +601,25 @@ test("the concurrent ticket limit is enforced", () => {
   assert.notEqual(second.status, 0);
   assert.match(second.stderr, /already running \(one\); the limit is 1/);
   companionJson(["cancel", "one"], { cwd: ctx.repo, env: ctx.env });
+});
+
+test("delegates started at the same time cannot exceed the concurrent ticket limit", async () => {
+  const ctx = setupRepo();
+  companionJson(["setup", "--max-parallel", "1"], { cwd: ctx.repo, env: ctx.env });
+  const names = ["one", "two", "three"];
+  const results = await Promise.all(
+    names.map((name) => companionAsync(["delegate", "--ticket", name, "--isolation", "worktree", "--json", "Long.\nFAKE_SLOW"], ctx))
+  );
+  const winners = names.filter((_, index) => results[index].code === 0);
+  for (const name of winners) {
+    companion(["cancel", name], { cwd: ctx.repo, env: ctx.env });
+  }
+  assert.equal(winners.length, 1, JSON.stringify(results));
+  for (const result of results.filter((entry) => entry.code !== 0)) {
+    assert.match(result.stderr, /already running \(\w+\); the limit is 1/);
+  }
+  assert.deepEqual(fs.readdirSync(path.join(resolveStateDir(ctx.repo), "worktrees")), winners, "a refused delegate leaves no worktree");
+  assert.equal(fs.readdirSync(path.join(resolveStateDir(ctx.repo), "jobs")).filter((name) => name.endsWith(".log")).length, 1, "and no job log");
 });
 
 test("rescue resume never picks up a ticket thread", () => {
@@ -665,6 +706,98 @@ test("worktree integration aborts atomically on conflicting edits and merges cle
   assert.equal(alreadyPurged.status, 0, alreadyPurged.stderr);
   assert.match(alreadyPurged.stdout, /No retained worktree for clash/);
   assert.equal(companionJson(["close", "clash", "--purge"], { cwd: ctx.repo, env: ctx.env }).purged, false);
+});
+
+test("integrate --allow-conflicts never marks a ticket integrated, or loses its worktree, over a conflict it cannot write", () => {
+  const ctx = setupRepo();
+  const binary = (tag) => Buffer.from([0, 1, 2, 0, ...Buffer.from(tag)]);
+  const lead = (name) => path.join(ctx.repo, "src", name);
+  fs.writeFileSync(lead("image.bin"), binary("base"));
+  fs.writeFileSync(lead("kept.js"), "base\n");
+  fs.writeFileSync(lead("text.js"), "base\n");
+  const { launched } = delegateAndWait(ctx, ["--ticket", "mixed", "--isolation", "worktree", "Edit.\nFAKE_WRITE src/text.js codex\\n"]);
+  const codex = (name) => path.join(launched.workdir, "src", name);
+  fs.writeFileSync(codex("image.bin"), binary("codex"));
+  fs.rmSync(codex("kept.js"));
+  fs.writeFileSync(lead("image.bin"), binary("lead"));
+  fs.writeFileSync(lead("kept.js"), "lead\n");
+  fs.writeFileSync(lead("text.js"), "lead\n");
+
+  const refused = companion(["integrate", "mixed", "--allow-conflicts"], { cwd: ctx.repo, env: ctx.env });
+  assert.equal(refused.status, 2, refused.stdout);
+  assert.match(refused.stdout, /nothing was written/);
+  assert.match(refused.stdout, /CONFLICT src\/image\.bin: both sides changed a binary/);
+  assert.match(refused.stdout, /CONFLICT src\/kept\.js: Codex deleted a file the lead modified/);
+  assert.match(refused.stdout, /`--allow-conflicts` does not apply them either: src\/image\.bin, src\/kept\.js/);
+  assert.doesNotMatch(refused.stdout, /or rerun with/);
+  assert.equal(readTicketRecord(ctx.repo, "mixed").state, "needs-review");
+  assert.equal(fs.readFileSync(lead("text.js"), "utf8"), "lead\n");
+
+  const close = companion(["close", "mixed", "--accepted"], { cwd: ctx.repo, env: ctx.env });
+  assert.notEqual(close.status, 0);
+  assert.match(close.stderr, /never integrated/);
+  assert.deepEqual(fs.readFileSync(codex("image.bin")), binary("codex"), "Codex's version still exists");
+
+  fs.copyFileSync(codex("image.bin"), lead("image.bin"));
+  fs.rmSync(lead("kept.js"));
+  const applied = companion(["integrate", "mixed", "--allow-conflicts"], { cwd: ctx.repo, env: ctx.env });
+  assert.equal(applied.status, 0, applied.stderr);
+  assert.match(applied.stdout, /CONFLICT MARKERS src\/text\.js/);
+  assert.match(applied.stdout, /CONFLICT src\/text\.js: both sides changed overlapping lines/);
+  assert.match(applied.stdout, /Next: resolve the conflict markers, run combined validation/);
+  assert.match(fs.readFileSync(lead("text.js"), "utf8"), /<<<<<<< lead\nlead\n=======\ncodex\n>>>>>>> codex\/mixed/);
+  assert.equal(readTicketRecord(ctx.repo, "mixed").state, "integrated");
+  companionJson(["close", "mixed", "--accepted"], { cwd: ctx.repo, env: ctx.env });
+  assert.equal(fs.existsSync(launched.workdir), false);
+});
+
+test("close --accepted keeps the worktree of a ticket an older version integrated without its conflicts", () => {
+  const ctx = setupRepo();
+  const { launched } = delegateAndWait(ctx, ["--ticket", "legacy", "--isolation", "worktree", "Edit.\nFAKE_WRITE src/new.js codex"]);
+  companionJson(["integrate", "legacy"], { cwd: ctx.repo, env: ctx.env });
+  const record = readTicketRecord(ctx.repo, "legacy");
+  record.integrations[0].conflicts = [
+    { path: "src/image.bin", reason: "both sides changed a binary, symlink, or non-file entry" },
+    { path: "src/new.js", reason: "both sides changed overlapping lines" }
+  ];
+  fs.writeFileSync(resolveTicketFile(ctx.repo, "legacy"), JSON.stringify(record));
+
+  const refused = companion(["close", "legacy", "--accepted"], { cwd: ctx.repo, env: ctx.env });
+  assert.notEqual(refused.status, 0);
+  assert.match(refused.stderr, /1 conflict\(s\) that were not written to your checkout: src\/image\.bin\./);
+  assert.equal(fs.existsSync(launched.workdir), true);
+  companionJson(["close", "legacy", "--accepted", "--force"], { cwd: ctx.repo, env: ctx.env });
+  assert.equal(fs.existsSync(launched.workdir), false);
+});
+
+test("two tickets integrated at the same time both land in full", async () => {
+  const ctx = setupRepo();
+  const names = Array.from({ length: 30 }, (_, index) => `f${String(index).padStart(2, "0")}.txt`);
+  const body = (first, last) => `${first}\n${"middle\n".repeat(8)}${last}\n`;
+  for (const name of names) {
+    fs.writeFileSync(path.join(ctx.repo, "src", name), body("first", "last"));
+  }
+  const top = delegateAndWait(ctx, ["--ticket", "top", "--isolation", "worktree", "Edit."]).launched.workdir;
+  const bottom = delegateAndWait(ctx, ["--ticket", "bottom", "--isolation", "worktree", "Edit."]).launched.workdir;
+  for (const name of names) {
+    fs.writeFileSync(path.join(top, "src", name), body("first (top)", "last"));
+    fs.writeFileSync(path.join(bottom, "src", name), body("first", "last (bottom)"));
+  }
+  // A lock whose holder died is taken over, as with the other locks.
+  const dead = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
+  await new Promise((resolve) => dead.on("exit", resolve));
+  const lockPath = path.join(resolveStateDir(ctx.repo), "integrate.lock");
+  fs.writeFileSync(lockPath, JSON.stringify({ pid: dead.pid, token: "dead" }));
+
+  const results = await Promise.all(["top", "bottom"].map((ticket) => companionAsync(["integrate", ticket, "--json"], ctx)));
+
+  for (const result of results) {
+    assert.equal(result.code, 0, `${result.stderr}${result.stdout}`);
+    assert.equal(JSON.parse(result.stdout).applied, true);
+  }
+  const incomplete = names.filter((name) => fs.readFileSync(path.join(ctx.repo, "src", name), "utf8") !== body("first (top)", "last (bottom)"));
+  assert.deepEqual(incomplete, [], `${incomplete.length} of ${names.length} files lost one side`);
+  assert.equal(fs.existsSync(lockPath), false, "the lock is released");
 });
 
 // ------------------------------------------------------------------------------------------

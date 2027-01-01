@@ -198,11 +198,13 @@ function readTreeEntry(repoRoot, treeish, filePath) {
     return null;
   }
   const [meta] = listing.split("\t");
-  const [mode, type, object] = meta.split(" ");
+  const [mode, type] = meta.split(" ");
   if (type !== "blob") {
     return { mode, type, content: null };
   }
-  return { mode, type, content: gitBuffer(repoRoot, ["cat-file", "blob", object]) };
+  // As a checkout would write it: line endings and filters (Git LFS, git-crypt) applied. Compared raw,
+  // an untouched file would look edited, and a new one would land as its stored form (an LFS pointer).
+  return { mode, type, content: gitBuffer(repoRoot, ["cat-file", "--filters", `${treeish}:${filePath}`]) };
 }
 
 function readWorkingFile(filePath) {
@@ -234,6 +236,29 @@ function sameContent(left, right) {
   return leftIsLink === rightIsLink && Boolean(left.content) && Boolean(right.content) && left.content.equals(right.content);
 }
 
+/** Whether file modes in this checkout mean anything (`core.fileMode`; never on Windows). */
+function tracksFileModes(repoRoot) {
+  return process.platform !== "win32" && git(repoRoot, ["config", "--bool", "core.fileMode"]).stdout?.trim() !== "false";
+}
+
+/**
+ * Three-way merge of the executable bit: whichever side changed it wins. Without a base, both sides
+ * added the file and a difference is a conflict (null).
+ */
+function mergeMode(ours, base, theirs) {
+  if (ours.mode === theirs.mode) {
+    return theirs.mode;
+  }
+  if (!base) {
+    return null;
+  }
+  return theirs.mode === base.mode ? ours.mode : theirs.mode;
+}
+
+function isRegularFile(entry) {
+  return entry?.mode === "100644" || entry?.mode === "100755";
+}
+
 function isText(buffer) {
   return buffer && !buffer.subarray(0, 8192).includes(0);
 }
@@ -250,7 +275,8 @@ function mergeText(repoRoot, ours, base, theirs, labels) {
       ["merge-file", "-p", "-L", labels[0], "-L", labels[1], "-L", labels[2], ...files],
       { cwd: repoRoot, encoding: "buffer", maxBuffer: 256 * 1024 * 1024, windowsHide: true }
     );
-    if (result.status == null || result.status < 0) {
+    // The status is the number of conflicts, at most 127; an error (git returns -1) arrives as 255.
+    if (result.status == null || result.status < 0 || result.status > 127) {
       return { clean: false, content: null };
     }
     return { clean: result.status === 0, content: result.stdout };
@@ -269,6 +295,17 @@ function intendedTargetState(step) {
   }
   const kind = step.entry.mode === "120000" ? "symlink" : "file";
   return { kind, sha256: sha256(step.entry.content) };
+}
+
+/** The target state of an entry read by readWorkingFile; "other" matches nothing that can be journaled. */
+function targetStateOf(entry) {
+  if (!entry) {
+    return { kind: "absent" };
+  }
+  if (!entry.content) {
+    return { kind: "other" };
+  }
+  return { kind: entry.mode === "120000" ? "symlink" : "file", sha256: sha256(entry.content) };
 }
 
 function readTargetState(target) {
@@ -344,9 +381,14 @@ function createIntegrationJournal({ repoRoot, ticketId, journalDir, plan, integr
       .filter((step) => step.action === "write" || step.action === "delete")
       .map((step, index) => {
         const target = assertSafeTarget(repoRoot, step.path);
+        const state = captureTarget(target, journalDir, index);
+        // The merge was computed from the content read while planning; never write it over newer content.
+        if (!sameTargetState(state, step.plannedFrom)) {
+          throw new Error(`${step.path} changed in your checkout while the integration was being prepared. Nothing was written; run integrate again.`);
+        }
         return {
           path: step.path,
-          state: captureTarget(target, journalDir, index),
+          state,
           intendedState: intendedTargetState(step)
         };
       });
@@ -519,16 +561,24 @@ function writeEntry(repoRoot, filePath, entry) {
 /**
  * Apply a worktree's not-yet-integrated changes to the lead's checkout with a per-file three-way
  * merge (base = last integration point, ours = lead's checkout, theirs = worktree). Nothing is
- * written unless every file merges cleanly, or `allowConflicts` is set (conflict markers are then
- * written for text files). The lead's index is never touched.
+ * written unless every file merges cleanly, or `allowConflicts` is set and every conflict can be
+ * written as conflict markers in a text file. The other conflicts (`unmergeable`: binary files,
+ * symlinks, delete against modify, modes) always refuse the whole integration: applying the rest
+ * would record as integrated a change that exists only in the worktree. The lead's index is never
+ * touched. Callers serialize integrations into one checkout (withIntegrationLock).
  */
 export function integrateWorktree({ repoRoot, worktree, ticketId, allowConflicts = false, journalDir = `${worktree.path}.integration-journal` }) {
   const recovery = recoverInterruptedIntegration({ repoRoot, worktree, journalDir });
   const base = worktree.integrationBase ?? worktree.baseCommit;
   const { tree: theirsTree, changes } = collectWorktreeChanges(worktree);
+  const modesMatter = changes.length > 0 && tracksFileModes(repoRoot);
   const plan = [];
   const conflicts = [];
-  let unsafePath = false;
+  const unmergeable = [];
+  const refuse = (filePath, reason) => {
+    conflicts.push({ path: filePath, reason });
+    unmergeable.push(filePath);
+  };
 
   for (const change of changes) {
     const baseEntry = readTreeEntry(repoRoot, base, change.path);
@@ -540,51 +590,93 @@ export function integrateWorktree({ repoRoot, worktree, ticketId, allowConflicts
       if (error.code !== "ERR_INTEGRATION_PATH_TRAVERSAL") {
         throw error;
       }
-      conflicts.push({ path: change.path, reason: "path traverses a symlink" });
-      unsafePath = true;
+      refuse(change.path, "path traverses a symlink");
+      continue;
+    }
+    if (change.status === "D" ? !baseEntry : !theirsEntry) {
+      // Git listed the change, but the path does not resolve (a file name that is not valid UTF-8).
+      refuse(change.path, "the file name cannot be read");
+      continue;
+    }
+    if (theirsEntry && !theirsEntry.content) {
+      refuse(change.path, theirsEntry.type === "commit" ? "a submodule or nested repository cannot be merged" : "the worktree's version cannot be read");
       continue;
     }
     const oursEntry = readWorkingFile(target);
+    const plannedFrom = targetStateOf(oursEntry);
 
+    if (theirsEntry && isRegularFile(oursEntry) && isRegularFile(theirsEntry)) {
+      if (!modesMatter) {
+        oursEntry.mode = isRegularFile(baseEntry) ? baseEntry.mode : theirsEntry.mode;
+      }
+      const mode = mergeMode(oursEntry, isRegularFile(baseEntry) ? baseEntry : null, theirsEntry);
+      if (!mode) {
+        refuse(change.path, "both sides added the file, one of them executable");
+        continue;
+      }
+      theirsEntry.mode = mode;
+    }
+
+    if (!theirsEntry && modesMatter && isRegularFile(oursEntry) && isRegularFile(baseEntry) && oursEntry.mode !== baseEntry.mode) {
+      refuse(change.path, "Codex deleted a file the lead modified");
+      continue;
+    }
     if (sameContent(oursEntry, baseEntry)) {
-      plan.push({ path: change.path, target, action: theirsEntry ? "write" : "delete", entry: theirsEntry, status: change.status });
+      plan.push({ path: change.path, target, action: theirsEntry ? "write" : "delete", entry: theirsEntry, status: change.status, plannedFrom });
       continue;
     }
     if (sameContent(oursEntry, theirsEntry)) {
-      plan.push({ path: change.path, target, action: "unchanged", status: change.status });
+      // Same bytes; only the executable bit may still have to be carried over.
+      const action = theirsEntry && oursEntry.mode !== theirsEntry.mode ? "write" : "unchanged";
+      plan.push({ path: change.path, target, action, entry: theirsEntry, status: change.status, plannedFrom });
+      continue;
+    }
+    if (isRegularFile(oursEntry) && isRegularFile(theirsEntry) && sameContent(theirsEntry, baseEntry)) {
+      // Codex changed only the mode; the lead's content stands.
+      plan.push({ path: change.path, target, action: "write", entry: { mode: theirsEntry.mode, content: oursEntry.content }, status: "merged", plannedFrom });
       continue;
     }
     const mergeable =
-      oursEntry?.content && theirsEntry?.content && oursEntry.mode !== "120000" && theirsEntry.mode !== "120000" &&
-      isText(oursEntry.content) && isText(theirsEntry.content) && (!baseEntry || isText(baseEntry.content));
+      isRegularFile(oursEntry) && isRegularFile(theirsEntry) && isText(oursEntry.content) && isText(theirsEntry.content) &&
+      (!baseEntry || (isRegularFile(baseEntry) && isText(baseEntry.content)));
     if (mergeable) {
       const merged = mergeText(repoRoot, oursEntry.content, baseEntry?.content ?? Buffer.alloc(0), theirsEntry.content, [
         "lead",
         "base",
         `codex/${ticketId}`
       ]);
+      if (!merged.content) {
+        refuse(change.path, "git could not merge the two versions");
+        continue;
+      }
+      const entry = { mode: theirsEntry.mode, content: merged.content };
       if (merged.clean) {
-        plan.push({ path: change.path, target, action: "write", entry: { mode: theirsEntry.mode, content: merged.content }, status: "merged" });
+        plan.push({ path: change.path, target, action: "write", entry, status: "merged", plannedFrom });
         continue;
       }
       conflicts.push({ path: change.path, reason: "both sides changed overlapping lines" });
-      if (merged.content) {
-        plan.push({ path: change.path, target, action: "write", entry: { mode: theirsEntry.mode, content: merged.content }, status: "conflict", conflict: true });
-      }
+      plan.push({ path: change.path, target, action: "write", entry, status: "conflict", plannedFrom });
       continue;
     }
-    conflicts.push({
-      path: change.path,
-      reason: !theirsEntry
+    refuse(
+      change.path,
+      !theirsEntry
         ? "Codex deleted a file the lead modified"
         : !oursEntry
           ? "the lead deleted a file Codex modified"
           : "both sides changed a binary, symlink, or non-file entry"
-    });
+    );
   }
 
-  if (unsafePath || (conflicts.length > 0 && !allowConflicts)) {
-    return { applied: false, conflicts, files: plan.map(({ path: filePath, action, status }) => ({ path: filePath, action, status })), theirsTree, recovery };
+  if (unmergeable.length > 0 || (conflicts.length > 0 && !allowConflicts)) {
+    return {
+      applied: false,
+      conflicts,
+      unmergeable,
+      files: plan.map(({ path: filePath, action, status }) => ({ path: filePath, action, status })),
+      theirsTree,
+      recovery
+    };
   }
 
   // Creating the commit object cannot alter the checkout or record a completed integration, so do
@@ -626,6 +718,7 @@ export function integrateWorktree({ repoRoot, worktree, ticketId, allowConflicts
   return {
     applied: true,
     conflicts,
+    unmergeable,
     files: plan.map(({ path: filePath, action, status }) => ({ path: filePath, action, status })),
     theirsTree,
     integratedCommit,

@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased: integrating a ticket never drops a change or overwrites another ticket
+
+- **Fix: `integrate --allow-conflicts` no longer loses Codex's version of a file.** It wrote conflict markers for text files, silently skipped every other conflict (a binary file, a file one side deleted or renamed and the other changed, a symlink), and still marked the ticket integrated. `close --accepted` then deleted the worktree with the only copy. Such a conflict now refuses the whole integration, with nothing written and the ticket unchanged. The answer names the files and how to go on: make both sides the same, or send the ticket back.
+  - With only text conflicts, `--allow-conflicts` works as before. The output now lists those conflicts and says to resolve them first. It used to show them only when nothing was written.
+  - `close --accepted` refuses to delete the worktree of a ticket that an older version integrated this way. `--force` accepts it anyway, and `--keep-worktree` keeps the worktree.
+  - A changed file whose name is not valid UTF-8 was skipped and counted as integrated, too. It is now a conflict. So is a nested Git repository, which ended the command with an internal error.
+  - `integrate --json` has the new field `unmergeable`, the paths that conflict markers cannot express.
+- **Fix: two tickets integrated at the same time no longer overwrite each other.** The lock was per ticket, so both read the checkout, merged, and wrote, and one side of almost every shared file was lost. One integration now runs at a time per repository. A second one waits for it, up to two minutes. The lock of a command that died is taken over, like the other locks, and `/codex:doctor` shows it. Creating a ticket's worktree waits for the same lock, so it never copies a half-integrated checkout.
+- Fix: a file you save while its merge is being prepared is no longer overwritten. The integration stops with nothing written.
+- Fix: integration merges the executable bit. A `chmod +x` of yours was undone when Codex changed the same file, and Codex's was lost if both sides had made the same edit. A file that both sides added with different modes is a conflict.
+- Fix: integration compares and writes files as Git checks them out. In a repository with CRLF line endings every file you both touched was a conflict, and a new Git LFS file arrived as its pointer text.
+- Fix: several `delegate` commands at the same moment can no longer start more tickets than `setup --max-parallel` allows.
+- Fix: `status --refresh-capacity` says when the refresh failed. It showed the older numbers without a word.
+- Fix: a file or folder whose name starts with two dots (`..foo`) is no longer reported as outside the repository in a ticket's evidence.
+- Fix: a broker lock whose owner could not be written (a full disk) is removed at once. It used to block other commands for up to 30 seconds.
+- `/codex:status` shows open tickets and Codex's account limits, as the README says. The command had told Claude to leave them out.
+- Docs: the help text lists every option, `/codex:doctor` and `setup --max-parallel` are in the README, and outdated maintainer notes are gone.
+- Licence (Apache-2.0 §4(b)): both `NOTICE` files list `commands/cancel.md`, changed in 1.1.5, and `commands/status.md`. In a full clone, `tests/notices.test.mjs` now compares the list with upstream's own files.
+
 ## 1.1.5 (2026-12-24): cancel says "cancelled" only once the work has ended, and never stops another program
 
 - **Fix: `/codex:cancel` no longer says "Cancelled" while Codex is still working.** It did so for a foreground command, which leads no process group of its own (upstream #786), for a process that ignored SIGTERM, and for a process whose identity could not be checked. Cancel now records the request, asks Codex to end the turn, waits for the job's own end, stops what is left and checks that it is gone. If any of that cannot be confirmed, the answer is "Not cancelled yet" with the reason and exit code 1. The request then stays open: `/codex:status` shows it, and you can run the command again, also with the name of a ticket. Until it is settled, that ticket takes no follow-up, is not integrated, keeps its worktree, and is not listed as cancelled.

@@ -35,8 +35,11 @@ In those repositories, tests run in the worktree may exercise the wrong code. Pr
 - ours == base → take theirs (add, modify, or delete).
 - ours == theirs → nothing to do.
 - both changed text → `git merge-file`; a clean merge is taken.
-- overlapping edits, binary/symlink conflicts, or delete-vs-modify → conflict.
+- only one side changed the executable bit → that change is kept.
+- overlapping edits, binary/symlink conflicts, delete-vs-modify (a rename counts as a delete and an add), or a file added on both sides with different modes → conflict.
 
-Any conflict aborts the whole integration with nothing written, unless `--allow-conflicts` is given (conflict markers are written into text files). After integrating, the integration point advances, so a later `followup` plus `integrate` applies only the new delta. If `HEAD` moved since the ticket started, the output says so; re-run combined validation either way.
+Any conflict aborts the whole integration with nothing written. `--allow-conflicts` changes that only if every conflict is an overlapping text edit: then both versions are written with conflict markers, and the output lists those files. One conflict of another kind still aborts everything, because its change would otherwise exist only in the worktree, which `close --accepted` deletes.
 
-Resolving conflicts: either merge by hand using the worktree files (`show <ticket>` prints the worktree path), or send the ticket back with `followup` describing the lead's changes it must adapt to, then integrate again.
+One integration runs at a time per repository; a second one waits up to two minutes for it. After integrating, the integration point advances, so a later `followup` plus `integrate` applies only the new delta. If `HEAD` moved since the ticket started, the output says so; re-run combined validation either way.
+
+Resolving conflicts: either merge by hand using the worktree files (`show <ticket>` prints the worktree path) and then make both sides the same, so that the next `integrate` finds nothing to merge in that file (copy the version you chose to the other side, or delete it on both), or send the ticket back with `followup` describing the lead's changes it must adapt to, then integrate again.

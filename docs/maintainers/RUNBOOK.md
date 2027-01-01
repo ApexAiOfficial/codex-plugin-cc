@@ -130,14 +130,7 @@ Done here on 2026-09-24: 0.144.1 → 0.156.1, and on 2026-09-26: 0.156.1 → 0.1
 
 Symptom: the card says `stopped by usage limits` and shows Codex's message, which includes the reset time ("try again at 11:10 PM"). Nothing ran, and the thread persists. Either wait and `cx followup <ticket>`, or do the work in Claude and `cx close <ticket> --abandoned --reason "…"`. Buying credits or upgrading the plan is the account owner's decision.
 
-### Model policy: DO NOT USE ASTRA — USE GPT-5.6 SOL XHIGH BY DEFAULT [real]
-
-Owner policy for this machine (2026-09-30), until the owner explicitly overrides it:
-- Never use Astra (`gpt-6-astra`, or any "strongest model" selection that resolves to Astra) for Codex work.
-- Default for substantial engineering work: GPT-5.6 Sol at `xhigh` reasoning. Pass it explicitly: `cx delegate … --model gpt-5.6-sol --effort xhigh`. The Codex config default is `gpt-5.6-sol` at `high`; do not rely on a default that might change.
-- Do not auto-upgrade to Astra because it is described as stronger.
-
-**Why this is a capacity policy, not a capability judgement:** during real orchestration (comms-bot P7, 2026-09-29), three parallel Astra lanes consumed essentially the whole 5-hour Codex allowance in about 15 minutes. That ended parallel throughput for hours and stranded half-finished tickets at `stopped by usage limits`. Sustained parallel work needs the most *accepted* work per 5-hour window, not the strongest single call. If parallel lanes still burn pathologically on Sol, reduce the lane count, not the model rule.
+Parallel tickets share one allowance, and a stronger model or a higher effort uses it faster. If tickets keep ending at the limit, lower the number that may run at once (`cx setup --max-parallel <n>`) or choose a cheaper model (`cx delegate … --model <m> --effort <e>`).
 
 ## A turn seems stuck [test]
 
@@ -146,6 +139,8 @@ Owner policy for this machine (2026-09-30), until the owner explicitly overrides
 ## Interrupted integration [test]
 
 If `integrate` was killed mid-way, a `<worktree>.integration-journal/` directory remains. Do not delete it. Rerun `cx integrate <ticket>`: it restores the files the interrupted run wrote, then integrates again. If it refuses with "paths changed after the interrupted integration", you edited those files since. Resolve them by hand, then rerun. A conflict in normal integration writes nothing: resolve from the worktree, or `followup` with instructions.
+
+Integrations into one repository run one at a time, under `integrate.lock` in the state dir; `delegate --isolation worktree` takes it too while it copies the checkout. A waiting command gives up after two minutes and names the pid that holds the lock. The lock of a dead holder is taken over by the next command.
 
 ## Broker trouble [real]
 
@@ -246,7 +241,7 @@ In the session, paste the prompt from `tests/drills/live-check-prompt.md`, wait 
 
 ## Not yet validated here
 
-These are expected to work but have not been exercised end to end: Windows and macOS behavior (CI runs only `tests/process.test.mjs` there), account switching mid-ticket, and step 7 of the move from `openai-codex` to `codex-plugin-cc` on a real install (step 7 deletes the old data directory, so back it up first, as step 2 says).
+These are expected to work but have not been exercised end to end: Windows and macOS behavior beyond process control (CI runs only `tests/process.test.mjs`, `tests/cancel.test.mjs` and `tests/substrate.test.mjs` there, and some of those tests are skipped on Windows), account switching mid-ticket, and step 7 of the move from `openai-codex` to `codex-plugin-cc` on a real install (step 7 deletes the old data directory, so back it up first, as step 2 says).
 
 To check Windows, on a Windows machine with Node 22 or later, Git and the Codex CLI (PowerShell):
 

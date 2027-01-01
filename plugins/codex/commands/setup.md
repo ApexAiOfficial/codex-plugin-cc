@@ -1,6 +1,6 @@
 ---
-description: Check whether the local Codex CLI is ready and optionally toggle the stop-time review gate
-argument-hint: '[--enable-review-gate|--disable-review-gate]'
+description: Check whether the local Codex CLI is ready, and optionally toggle the stop-time review gate or set how many Codex tickets may run at once
+argument-hint: '[--enable-review-gate|--disable-review-gate] [--max-parallel <n>]'
 disable-model-invocation: true
 allowed-tools: Bash(node:*), Bash(npm install -g @openai/codex), AskUserQuestion
 ---
