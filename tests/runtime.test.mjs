@@ -390,7 +390,8 @@ test("a review without a verdict is a failed review, never a clean one", () => {
     ["review", "only-progress", /without a result: "Reviewer failed to output a response\."/],
     ["adversarial-review", "silent-turn", /did not return a final structured message/],
     ["adversarial-review", "review-prose", /did not return a review verdict/],
-    ["adversarial-review", "review-without-verdict", /returned no valid review verdict: Missing string `verdict`/]
+    ["adversarial-review", "review-without-verdict", /returned no valid review verdict: Missing string `verdict`/],
+    ["adversarial-review", "review-unknown-verdict", /returned no valid review verdict: Unknown `verdict`; expected "approve" or "needs-attention"/]
   ];
   for (const [command, behavior, reason] of cases) {
     const label = `${command}, ${behavior}`;

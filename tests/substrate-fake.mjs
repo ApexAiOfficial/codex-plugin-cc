@@ -221,6 +221,17 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
         record.status = MODE === "answered-system-error" ? "systemError" : "idle";
         return;
       }
+      if (MODE === "phaseless-lost-completion") {
+        // As an older Codex: the answer carries no phase, and turn/completed never arrives.
+        say("the answer", null);
+        record.status = "idle";
+        return;
+      }
+      if (MODE === "lost-completion-then-next-turn") {
+        // The turn ends without its completion event, and another client's turn already runs in the thread.
+        setTimeout(() => { record.turns.push(turn(turnId, "completed"), turn("turn_next")); }, 150);
+        return;
+      }
       if (MODE === "lost-completion") {
         // The turn finishes server-side but its completion notification never arrives.
         setTimeout(() => { record.status = "idle"; record.turns.push(turn(turnId, "completed")); }, 150);

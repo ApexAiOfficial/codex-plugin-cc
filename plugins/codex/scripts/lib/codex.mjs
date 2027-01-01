@@ -427,7 +427,12 @@ async function readTurnEnd(client, state) {
   };
   const threadStatus = (await read(false))?.status?.type ?? null;
   if (threadStatus === "active") {
-    return { running: true, threadStatus, turn: null };
+    // A thread runs one turn at a time, so a later turn in the list proves that this one is over.
+    // Without a readable list, "active" stands.
+    const listed = (await read(true).catch(() => null))?.turns ?? [];
+    const own = listed.findIndex((candidate) => candidate.id === state.turnId);
+    const ended = own >= 0 && own < listed.length - 1 && listed[own].status !== "inProgress";
+    return { running: !ended, threadStatus, turn: ended ? listed[own] : null };
   }
   let turns = [];
   try {
@@ -723,7 +728,7 @@ function startTurnWatchdog(client, state) {
         state.lastActivityAt = Date.now();
       } else if (!state.completed) {
         // Without a record, an answer or a review text is the only evidence that the work was done.
-        const turn = end.turn ?? (state.finalAnswerSeen || state.reviewText ? unrecordedTurn(state, end.threadStatus) : null);
+        const turn = end.turn ?? (state.answered || state.reviewText ? unrecordedTurn(state, end.threadStatus) : null);
         if (turn && turn.status !== "inProgress") {
           emitProgress(state.onProgress, `Recovered turn ${turn.id} (${turn.status}) after its completion event was lost.`, "finalizing");
           completeTurn(state, turn);

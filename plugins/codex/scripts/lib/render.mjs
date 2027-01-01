@@ -25,6 +25,9 @@ function formatLineRange(finding) {
   return `:${finding.line_start}-${finding.line_end}`;
 }
 
+/** The verdicts that `schemas/review-output.schema.json` allows. */
+const REVIEW_VERDICTS = ["approve", "needs-attention"];
+
 /** Why `data` is not a review result with a verdict, or null when it is one. */
 export function validateReviewResultShape(data) {
   if (!data || typeof data !== "object" || Array.isArray(data)) {
@@ -32,6 +35,9 @@ export function validateReviewResultShape(data) {
   }
   if (typeof data.verdict !== "string" || !data.verdict.trim()) {
     return "Missing string `verdict`.";
+  }
+  if (!REVIEW_VERDICTS.includes(data.verdict.trim())) {
+    return `Unknown \`verdict\`; expected ${REVIEW_VERDICTS.map((verdict) => `"${verdict}"`).join(" or ")}.`;
   }
   if (typeof data.summary !== "string" || !data.summary.trim()) {
     return "Missing string `summary`.";

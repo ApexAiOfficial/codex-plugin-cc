@@ -119,6 +119,20 @@ test("a turn whose completion event is lost is recovered from the thread record"
     assert.equal(result.status, 0);
   }));
 
+test("a turn whose completion event is lost ends although the thread's next turn already runs", () =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "lost-completion-then-next-turn", CODEX_COMPANION_TURN_PROBE_MS: "300" }, async () => {
+    const result = await runAppServerTurn(repo(), { prompt: "work", persistThread: true, disableBroker: true });
+    assert.equal(result.turn.status, "completed");
+    assert.notEqual(result.turn.id, "turn_next");
+  }));
+
+test("an answer without a phase counts when an ephemeral thread ends without a completion event", () =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "phaseless-lost-completion", CODEX_COMPANION_TURN_PROBE_MS: "300" }, async () => {
+    const result = await runAppServerTurn(repo(), { prompt: "work", disableBroker: true });
+    assert.equal(result.status, 0);
+    assert.equal(result.finalMessage, "the answer");
+  }));
+
 test("a final answer does not end a turn that the app-server still calls active", () =>
   withEnv({ FAKE_SUBSTRATE_MODE: "work-after-final" }, async () => {
     const result = await runAppServerTurn(repo(), { prompt: "work", sandbox: "workspace-write", disableBroker: true });

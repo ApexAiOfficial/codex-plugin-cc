@@ -207,6 +207,9 @@ function structuredReviewPayload(prompt) {
     if (BEHAVIOR === "review-without-verdict") {
       return JSON.stringify({ summary: "Everything looks fine to me.", findings: [], next_steps: [] });
     }
+    if (BEHAVIOR === "review-unknown-verdict") {
+      return JSON.stringify({ verdict: "looks-fine", summary: "Everything looks fine to me.", findings: [], next_steps: [] });
+    }
     if (BEHAVIOR === "adversarial-clean") {
       return JSON.stringify({
         verdict: "approve",
