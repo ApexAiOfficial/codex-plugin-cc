@@ -55,7 +55,7 @@ Releases up to 1.1.1 used upstream's marketplace name, so those installs are `co
 
    ```bash
    claude plugin disable codex@openai-codex
-   claude plugin marketplace add ApexAiOfficial/codex-plugin-cc#v1.1.5
+   claude plugin marketplace add ApexAiOfficial/codex-plugin-cc#v1.1.6
    claude plugin install codex@codex-plugin-cc
    ```
 
@@ -267,7 +267,7 @@ To check Windows, on a Windows machine with Node 22 or later, Git and the Codex 
 1. Run the suite from a clone at the release tag. Expect no failures; the tests that need POSIX links or FIFOs report as skipped.
 
    ```powershell
-   git clone https://github.com/ApexAiOfficial/codex-plugin-cc; cd codex-plugin-cc; git checkout v1.1.5
+   git clone https://github.com/ApexAiOfficial/codex-plugin-cc; cd codex-plugin-cc; git checkout v1.1.6
    npm ci; npm test
    ```
 

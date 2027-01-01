@@ -76,7 +76,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       if (MODE === "hang-thread-start") return;
       // Unique across fake instances so tests sharing one log never confuse threads.
       const id = "thr_" + process.pid + "_" + nextThread++;
-      threads.set(id, { status: "idle", turns: [] });
+      threads.set(id, { status: "idle", turns: [], ephemeral: p.ephemeral === true });
       send({ id: message.id, result: { thread: thread(id), model: "fake", sandbox: { type: "readOnly", networkAccess: false } } });
       const started = () => send({ method: "thread/started", params: { thread: thread(id) } });
       // "late-thread-started": the announcement arrives after the answer, when another client may be asking.
@@ -104,6 +104,10 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       return send({ id: message.id, result: { status: "unsubscribed" } });
     case "thread/read": {
       const record = threads.get(p.threadId) || { status: "notLoaded", turns: [] };
+      if (p.includeTurns && record.ephemeral) {
+        // Codex 0.157.1: an ephemeral thread has a status, but no turn list.
+        return send({ id: message.id, error: { code: -32600, message: "ephemeral threads do not support includeTurns" } });
+      }
       return send({ id: message.id, result: { thread: thread(p.threadId, { status: { type: record.status }, turns: p.includeTurns ? record.turns : [] }) } });
     }
     case "turn/interrupt": {
@@ -194,8 +198,38 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       }
       if (MODE === "fatal-error-inferred-completion") {
         send({ method: "error", params: { threadId, turnId, willRetry: false, error: { message: "model rejected the request", codexErrorInfo: "badRequest", additionalDetails: null } } });
-        // No turn/completed: completion is inferred from the final answer.
+        // No turn/completed: only the thread's status says that the turn has ended.
+        record.status = "systemError";
         send({ method: "item/completed", params: { threadId, turnId, item: { type: "agentMessage", id: "m" + turnId, text: "partial", phase: "final_answer" } } });
+        return;
+      }
+      const say = (text, phase) => send({ method: "item/completed", params: { threadId, turnId, item: { type: "agentMessage", id: "m" + turnId + phase, text, phase } } });
+      if (MODE === "work-after-final") {
+        // Upstream #826: a final answer, then more work in the same turn, then the real end.
+        say("first answer", "final_answer");
+        setTimeout(() => {
+          send({ method: "item/completed", params: { threadId, turnId, item: { type: "fileChange", id: "late", status: "completed", changes: [{ path: "late.txt", kind: { type: "add" }, diff: "" }] } } });
+          say("still tidying up", "commentary");
+        }, 700);
+        setTimeout(() => { record.status = "idle"; complete(threadId, turnId, "real answer"); }, 1500);
+        return;
+      }
+      if (MODE === "answered-lost-completion" || MODE === "answered-system-error") {
+        // The answer arrives, the thread ends, and turn/completed never does.
+        say("the answer", "final_answer");
+        say("closing remark", "commentary");
+        record.status = MODE === "answered-system-error" ? "systemError" : "idle";
+        return;
+      }
+      if (MODE === "phaseless-lost-completion") {
+        // As an older Codex: the answer carries no phase, and turn/completed never arrives.
+        say("the answer", null);
+        record.status = "idle";
+        return;
+      }
+      if (MODE === "lost-completion-then-next-turn") {
+        // The turn ends without its completion event, and another client's turn already runs in the thread.
+        setTimeout(() => { record.turns.push(turn(turnId, "completed"), turn("turn_next")); }, 150);
         return;
       }
       if (MODE === "lost-completion") {

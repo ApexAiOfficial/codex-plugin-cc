@@ -46,6 +46,9 @@ const CLOSE_DEADLINE_MS = 4000;
 const CLOSE_DESCENDANT_GRACE_MS = 1000;
 // Windows only: the time for PowerShell to list those processes, and to verify them again.
 const CLOSE_LIST_MS = 3000;
+// How long the app-server's own exit may take to arrive after a write to it failed. The exit says
+// more than the failed write, so it is the reason given if it comes in time.
+const WRITE_FAILED_EXIT_MS = 1000;
 // How long a broker connection may take to close before it is cut.
 const BROKER_CLOSE_MS = 1000;
 
@@ -271,6 +274,13 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
     // Capacity telemetry is observed where the real app-server is (direct workers and the shared
     // broker's own upstream connection), never on broker clients, so nothing is recorded twice.
     this.capacityObserver = createCapacityObserver({ cwd });
+    // The end of the process itself. exitPromise is the end of the connection, which a failed
+    // write or an unreadable line also brings about while the process goes on running.
+    this.processGone = new Promise((resolve) => {
+      this.resolveProcessGone = resolve;
+    });
+    /** @type {NodeJS.Timeout | null} */
+    this.writeFailedTimer = null;
   }
 
   async initialize() {
@@ -290,10 +300,14 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
     });
 
     this.proc.on("error", (error) => {
+      if (this.proc.pid === undefined) {
+        this.resolveProcessGone(undefined);
+      }
       this.handleExit(error);
     });
 
     this.proc.on("exit", (code, signal) => {
+      this.resolveProcessGone(undefined);
       const stderr = this.stderr.trim();
       const detail =
         code === 0
@@ -302,6 +316,18 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
               `codex app-server exited unexpectedly (${signal ? `signal ${signal}` : `exit ${code}`}).${stderr ? `\n${stderr}` : ""}`
             );
       this.handleExit(detail);
+    });
+
+    // Without a listener, a write to an app-server that has just died ends this whole process.
+    this.proc.stdin.on("error", (error) => {
+      if (this.exitResolved || this.writeFailedTimer) {
+        return;
+      }
+      const reason = /** @type {NodeJS.ErrnoException} */ (error).code ?? error.message;
+      // Its exit usually follows at once and says more, so that gets the first word.
+      this.writeFailedTimer = setTimeout(() => {
+        this.handleExit(createProtocolError(`codex app-server no longer reads its input (${reason}).`));
+      }, WRITE_FAILED_EXIT_MS);
     });
 
     this.readline = readline.createInterface({ input: this.proc.stdout });
@@ -314,6 +340,11 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
       capabilities: this.options.capabilities ?? DEFAULT_CAPABILITIES
     });
     this.notify("initialized", {});
+  }
+
+  handleExit(error) {
+    clearTimeout(this.writeFailedTimer ?? undefined);
+    super.handleExit(error);
   }
 
   close() {
@@ -363,7 +394,7 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
 
     let deadline = null;
     const exited = await Promise.race([
-      this.exitPromise.then(() => true),
+      (proc ? this.processGone : this.exitPromise).then(() => true),
       new Promise((resolve) => {
         deadline = setTimeout(() => resolve(false), CLOSE_DEADLINE_MS);
       })
@@ -500,6 +531,9 @@ export class CodexAppServerClient {
     } catch (error) {
       if (client instanceof BrokerCodexAppServerClient) {
         client.socket?.destroy();
+      } else if (client.proc) {
+        // Nobody gets this client, so nobody else could stop the app-server it started.
+        await client.close().catch(() => {});
       }
       throw error;
     }

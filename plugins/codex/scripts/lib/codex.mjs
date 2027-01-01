@@ -23,6 +23,9 @@
  *   finalTurn: Turn | null,
  *   completed: boolean,
  *   finalAnswerSeen: boolean,
+ *   answered: boolean,
+ *   readEnd: (() => Promise<TurnEnd>) | null,
+ *   endCheckMs: number,
  *   pendingCollaborations: Set<string>,
  *   activeSubagentTurns: Set<string>,
  *   completionTimer: ReturnType<typeof setTimeout> | null,
@@ -350,6 +353,9 @@ function createTurnCaptureState(threadId, options = {}) {
     finalTurn: null,
     completed: false,
     finalAnswerSeen: false,
+    answered: false,
+    readEnd: null,
+    endCheckMs: FIRST_END_CHECK_MS,
     pendingCollaborations: new Set(),
     activeSubagentTurns: new Set(),
     completionTimer: null,
@@ -393,33 +399,88 @@ function completeTurn(state, turn = null, options = {}) {
   }
 
   if (options.inferred) {
-    emitProgress(state.onProgress, "Turn completion inferred after the main thread finished and subagent work drained.", "finalizing");
+    emitProgress(state.onProgress, `Codex reports turn ${state.finalTurn.id} as ended (${state.finalTurn.status}); its completion event did not arrive.`, "finalizing");
   }
 
   state.resolveCompletion(state);
 }
 
-function scheduleInferredCompletion(state) {
-  if (state.completed || state.finalTurn || !state.finalAnswerSeen) {
-    return;
-  }
+/** The turn as far as it is known when Codex keeps no record of it (an ephemeral thread). */
+function unrecordedTurn(state, threadStatus) {
+  return {
+    id: state.turnId ?? "inferred-turn",
+    status: threadStatus === "systemError" ? "failed" : "completed"
+  };
+}
 
-  if (state.pendingCollaborations.size > 0 || state.activeSubagentTurns.size > 0) {
+/**
+ * What the app-server itself says about the turn. Codex keeps no turn list for an ephemeral thread
+ * (every review runs in one), so there `turn` is null and the thread's own status has to do.
+ *
+ * @typedef {{ running: boolean, threadStatus: string | null, turn: Turn | null }} TurnEnd
+ * @returns {Promise<TurnEnd>}
+ */
+async function readTurnEnd(client, state) {
+  const read = async (includeTurns) => {
+    const params = { threadId: state.threadId, includeTurns };
+    return (await client.request("thread/read", params, { timeoutMs: TURN_PROBE_RPC_TIMEOUT_MS })).thread;
+  };
+  const threadStatus = (await read(false))?.status?.type ?? null;
+  if (threadStatus === "active") {
+    // A thread runs one turn at a time, so a later turn in the list proves that this one is over.
+    // Without a readable list, "active" stands.
+    const listed = (await read(true).catch(() => null))?.turns ?? [];
+    const own = listed.findIndex((candidate) => candidate.id === state.turnId);
+    const ended = own >= 0 && own < listed.length - 1 && listed[own].status !== "inProgress";
+    return { running: !ended, threadStatus, turn: ended ? listed[own] : null };
+  }
+  let turns = [];
+  try {
+    turns = (await read(true))?.turns ?? [];
+  } catch (error) {
+    if (!TURN_LIST_REFUSED_CODES.has(error?.rpcCode)) {
+      throw error;
+    }
+  }
+  return { running: false, threadStatus, turn: turns.find((candidate) => candidate.id === state.turnId) ?? null };
+}
+
+/**
+ * After a final answer with no subagent work open, ask whether the turn is over: its completion
+ * event can get lost. The answer alone proves nothing, since Codex can go on working after it
+ * (upstream #826), so the turn is completed only when the app-server says that it has ended.
+ */
+function scheduleInferredCompletion(state) {
+  const settled = () =>
+    state.completed ||
+    state.finalTurn ||
+    !state.finalAnswerSeen ||
+    state.pendingCollaborations.size > 0 ||
+    state.activeSubagentTurns.size > 0;
+  if (settled() || !state.readEnd) {
     return;
   }
 
   clearCompletionTimer(state);
-  state.completionTimer = setTimeout(() => {
-    state.completionTimer = null;
-    if (state.completed || state.finalTurn || !state.finalAnswerSeen) {
+  const timer = setTimeout(async () => {
+    if (settled()) {
       return;
     }
-    if (state.pendingCollaborations.size > 0 || state.activeSubagentTurns.size > 0) {
+    // No answer is no proof either way: the watchdog reports an app-server that stopped answering.
+    const end = await state.readEnd().catch(() => null);
+    // A newer timer, or none, means that this check was overtaken while it waited for its answer.
+    if (settled() || state.completionTimer !== timer) {
       return;
     }
-    completeTurn(state, null, { inferred: true });
-  }, 250);
-  state.completionTimer.unref?.();
+    if (end && !end.running && end.turn?.status !== "inProgress") {
+      completeTurn(state, end.turn ?? unrecordedTurn(state, end.threadStatus), { inferred: true });
+      return;
+    }
+    state.endCheckMs = Math.min(state.endCheckMs * 2, MAX_END_CHECK_MS);
+    scheduleInferredCompletion(state);
+  }, state.endCheckMs);
+  state.completionTimer = timer;
+  timer.unref?.();
 }
 
 function belongsToTurn(state, message) {
@@ -455,7 +516,14 @@ function recordItem(state, item, lifecycle, threadId = null) {
     });
     if (item.text) {
       if (!threadId || threadId === state.threadId) {
-        state.lastAgentMessage = item.text;
+        // A remark after the final answer does not replace it; a second final answer does.
+        if (item.phase !== "commentary" || !state.finalAnswerSeen) {
+          state.lastAgentMessage = item.text;
+        }
+        // A message without a phase may be the answer (older Codex versions send none).
+        if (lifecycle === "completed" && item.phase !== "commentary") {
+          state.answered = true;
+        }
         if (lifecycle === "completed" && item.phase === "final_answer") {
           state.finalAnswerSeen = true;
           scheduleInferredCompletion(state);
@@ -601,6 +669,11 @@ const TURN_PROBE_ENV = "CODEX_COMPANION_TURN_PROBE_MS";
 const DEFAULT_TURN_PROBE_MS = 120000;
 const TURN_PROBE_RPC_TIMEOUT_MS = 30000;
 const MAX_FAILED_TURN_PROBES = 2;
+// "ephemeral threads do not support includeTurns" and "list_turns is not supported yet" (Codex 0.157.1).
+const TURN_LIST_REFUSED_CODES = new Set([-32600, -32601]);
+// The first check comes this long after the final answer; each "still running" doubles the wait.
+const FIRST_END_CHECK_MS = 250;
+const MAX_END_CHECK_MS = 10000;
 
 function resolveTurnProbeMs() {
   const configured = process.env[TURN_PROBE_ENV];
@@ -649,23 +722,19 @@ function startTurnWatchdog(client, state) {
       return;
     }
     try {
-      const { thread } = await client.request("thread/read", { threadId: state.threadId }, { timeoutMs: TURN_PROBE_RPC_TIMEOUT_MS });
+      const end = await readTurnEnd(client, state);
       failedProbes = 0;
-      if (thread?.status?.type === "active") {
+      if (end.running) {
         state.lastActivityAt = Date.now();
       } else if (!state.completed) {
-        const withTurns = await client.request(
-          "thread/read",
-          { threadId: state.threadId, includeTurns: true },
-          { timeoutMs: TURN_PROBE_RPC_TIMEOUT_MS }
-        );
-        const turn = (withTurns.thread?.turns ?? []).find((candidate) => candidate.id === state.turnId);
+        // Without a record, an answer or a review text is the only evidence that the work was done.
+        const turn = end.turn ?? (state.answered || state.reviewText ? unrecordedTurn(state, end.threadStatus) : null);
         if (turn && turn.status !== "inProgress") {
           emitProgress(state.onProgress, `Recovered turn ${turn.id} (${turn.status}) after its completion event was lost.`, "finalizing");
           completeTurn(state, turn);
           return;
         }
-        fail(`The Codex thread is ${thread?.status?.type ?? "unknown"} but turn ${state.turnId} never reported completion.`);
+        fail(`The Codex thread is ${end.threadStatus ?? "unknown"} but turn ${state.turnId} never reported completion.`);
         return;
       }
     } catch (error) {
@@ -700,6 +769,7 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
   const state = createTurnCaptureState(threadId, options);
   const previousHandler = client.notificationHandler;
   state.lastActivityAt = Date.now();
+  state.readEnd = () => readTurnEnd(client, state);
 
   client.setNotificationHandler((message) => {
     state.lastActivityAt = Date.now();
@@ -1417,6 +1487,7 @@ export async function runAppServerTurn(cwd, options = {}) {
       threadId,
       turnId: turnState.turnId,
       finalMessage: turnState.lastAgentMessage,
+      answered: turnState.answered,
       reasoningSummary: turnState.reasoningSummary,
       turn: turnState.finalTurn,
       error: turnState.error,
@@ -1475,7 +1546,7 @@ export function parseStructuredOutput(rawOutput, fallback = {}) {
   if (!rawOutput) {
     return {
       parsed: null,
-      parseError: fallback.failureMessage ?? "Codex did not return a final structured message.",
+      parseError: fallback.failureMessage || "Codex did not return a final structured message.",
       rawOutput: rawOutput ?? "",
       ...fallback
     };

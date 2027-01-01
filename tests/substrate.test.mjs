@@ -112,11 +112,79 @@ test("a turn fails fast when the app-server dies mid-turn", () =>
     assert.ok(Date.now() - started < 5000);
   }));
 
+// What Node reports when the other end of a pipe is gone.
+const brokenPipe = () => Object.assign(new Error("write EPIPE"), { code: "EPIPE", syscall: "write" });
+
+test("a failed write to the app-server fails the request, not the whole command", () =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "hang-thread-start", CODEX_COMPANION_RPC_TIMEOUT_MS: "0" }, async () => {
+    const client = await CodexAppServerClient.connect(repo(), { disableBroker: true });
+    const unanswered = client.request("thread/start", {});
+    client.proc.stdin.emit("error", brokenPipe());
+    await assert.rejects(unanswered, /no longer reads its input \(EPIPE\)/);
+    await client.close();
+  }));
+
+test("when the app-server's end follows a failed write, the end is the reason given", () =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "exit-mid-turn", CODEX_COMPANION_RPC_TIMEOUT_MS: "0" }, async () => {
+    const client = await CodexAppServerClient.connect(repo(), { disableBroker: true });
+    const { thread } = await client.request("thread/start", {});
+    await client.request("turn/start", { threadId: thread.id, input: [] });
+    client.proc.stdin.destroy(brokenPipe());
+    await assert.rejects(client.request("thread/read", { threadId: thread.id }), /exited unexpectedly \(exit 3\)/);
+    await client.close();
+  }));
+
 test("a turn whose completion event is lost is recovered from the thread record", () =>
   withEnv({ FAKE_SUBSTRATE_MODE: "lost-completion", CODEX_COMPANION_TURN_PROBE_MS: "300" }, async () => {
-    const result = await runAppServerTurn(repo(), { prompt: "work", disableBroker: true });
+    const result = await runAppServerTurn(repo(), { prompt: "work", persistThread: true, disableBroker: true });
     assert.equal(result.turn.status, "completed");
     assert.equal(result.status, 0);
+  }));
+
+test("a turn whose completion event is lost ends although the thread's next turn already runs", () =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "lost-completion-then-next-turn", CODEX_COMPANION_TURN_PROBE_MS: "300" }, async () => {
+    const result = await runAppServerTurn(repo(), { prompt: "work", persistThread: true, disableBroker: true });
+    assert.equal(result.turn.status, "completed");
+    assert.notEqual(result.turn.id, "turn_next");
+  }));
+
+test("an answer without a phase counts when an ephemeral thread ends without a completion event", () =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "phaseless-lost-completion", CODEX_COMPANION_TURN_PROBE_MS: "300" }, async () => {
+    const result = await runAppServerTurn(repo(), { prompt: "work", disableBroker: true });
+    assert.equal(result.status, 0);
+    assert.equal(result.finalMessage, "the answer");
+  }));
+
+test("a final answer does not end a turn that the app-server still calls active", () =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "work-after-final" }, async () => {
+    const result = await runAppServerTurn(repo(), { prompt: "work", sandbox: "workspace-write", disableBroker: true });
+    assert.equal(result.status, 0);
+    assert.equal(result.finalMessage, "real answer");
+    assert.deepEqual(result.touchedFiles, ["late.txt"], "work after the first answer belongs to the result");
+  }));
+
+test("an ephemeral thread without a completion event ends when the app-server calls it idle", () =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "answered-lost-completion" }, async () => {
+    const started = Date.now();
+    const result = await runAppServerTurn(repo(), { prompt: "work", disableBroker: true });
+    assert.equal(result.status, 0);
+    assert.equal(result.finalMessage, "the answer");
+    assert.ok(Date.now() - started < 5000, "it does not wait for the two-minute watchdog");
+  }));
+
+test("a thread that ended in a system error is not reported as completed", () =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "answered-system-error" }, async () => {
+    const result = await runAppServerTurn(repo(), { prompt: "work", disableBroker: true });
+    assert.equal(result.status, 1);
+    assert.equal(result.turn.status, "failed");
+  }));
+
+test("an ephemeral thread that went idle without an answer fails, and says what happened", () =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "lost-completion", CODEX_COMPANION_TURN_PROBE_MS: "300" }, async () => {
+    await assert.rejects(
+      runAppServerTurn(repo(), { prompt: "work", disableBroker: true }),
+      /thread is idle but turn \S+ never reported completion/
+    );
   }));
 
 test("a quiet but active turn is never failed for silence", () =>
@@ -823,6 +891,42 @@ test("closing an app-server that ignores SIGTERM finishes within a bounded time"
       })
     ]).finally(() => clearTimeout(timer));
     assert.ok(Date.now() - started < 8000);
+    await waitFor(() => !isProcessAlive(appServerPid), { timeoutMs: 3000 });
+  }));
+
+// A failed write ends the connection, not the app-server: close() still has to stop the process.
+for (const order of ["before", "during"]) {
+  test(`an app-server that only stopped reading is gone after close(), write failing ${order} it`, () =>
+    withEnv({ FAKE_SUBSTRATE_MODE: "ignore-term", CODEX_COMPANION_RPC_TIMEOUT_MS: "0" }, async () => {
+      const before = fake.entries().length;
+      const client = await CodexAppServerClient.connect(repo(), { disableBroker: true });
+      const [appServerPid] = appServerPids(before);
+      if (order === "before") {
+        client.proc.stdin.emit("error", brokenPipe());
+        await client.exitPromise;
+        await client.close();
+      } else {
+        const closing = client.close();
+        client.proc.stdin.emit("error", brokenPipe());
+        await closing;
+      }
+      // A little room: on Windows the direct child is the shell, not the app-server.
+      await waitFor(() => !isProcessAlive(appServerPid), { timeoutMs: 1000 });
+    }));
+}
+
+test("an app-server that could not be started at all fails at once", async () => {
+  const started = Date.now();
+  await assert.rejects(CodexAppServerClient.connect(path.join(repo(), ".git", "HEAD"), { disableBroker: true }));
+  assert.ok(Date.now() - started < 3000, "there is no process whose end could be waited for");
+});
+
+test("an app-server that never initializes is stopped when connecting fails", () =>
+  withEnv({ FAKE_SUBSTRATE_MODE: "hang-initialize", CODEX_COMPANION_RPC_TIMEOUT_MS: "300" }, async () => {
+    const before = fake.entries().length;
+    await assert.rejects(CodexAppServerClient.connect(repo(), { disableBroker: true }), /did not answer initialize/);
+    const [appServerPid] = appServerPids(before);
+    assert.ok(appServerPid);
     await waitFor(() => !isProcessAlive(appServerPid), { timeoutMs: 3000 });
   }));
 

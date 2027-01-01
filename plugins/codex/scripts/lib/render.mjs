@@ -25,12 +25,19 @@ function formatLineRange(finding) {
   return `:${finding.line_start}-${finding.line_end}`;
 }
 
-function validateReviewResultShape(data) {
+/** The verdicts that `schemas/review-output.schema.json` allows. */
+const REVIEW_VERDICTS = ["approve", "needs-attention"];
+
+/** Why `data` is not a review result with a verdict, or null when it is one. */
+export function validateReviewResultShape(data) {
   if (!data || typeof data !== "object" || Array.isArray(data)) {
     return "Expected a top-level JSON object.";
   }
   if (typeof data.verdict !== "string" || !data.verdict.trim()) {
     return "Missing string `verdict`.";
+  }
+  if (!REVIEW_VERDICTS.includes(data.verdict.trim())) {
+    return `Unknown \`verdict\`; expected ${REVIEW_VERDICTS.map((verdict) => `"${verdict}"`).join(" or ")}.`;
   }
   if (typeof data.summary !== "string" || !data.summary.trim()) {
     return "Missing string `summary`.";
@@ -79,10 +86,8 @@ function isStructuredReviewStoredResult(storedJob) {
   if (!result || typeof result !== "object" || Array.isArray(result)) {
     return false;
   }
-  return (
-    Object.prototype.hasOwnProperty.call(result, "result") ||
-    Object.prototype.hasOwnProperty.call(result, "parseError")
-  );
+  // Native reviews have both keys too, with null in them while the review text itself is the result.
+  return Boolean(result.result || result.parseError);
 }
 
 function formatJobLine(job) {
@@ -221,12 +226,15 @@ export function renderSetupReport(report) {
   return `${lines.join("\n").trimEnd()}\n`;
 }
 
+const NO_VERDICT_NOTE = "This is not a clean review: there is no verdict. Run the review again.";
+
 export function renderReviewResult(parsedResult, meta) {
   if (!parsedResult.parsed) {
     const lines = [
       `# Codex ${meta.reviewLabel}`,
       "",
       "Codex did not return valid structured JSON.",
+      NO_VERDICT_NOTE,
       "",
       `- Parse error: ${parsedResult.parseError}`
     ];
@@ -247,6 +255,7 @@ export function renderReviewResult(parsedResult, meta) {
       "",
       `Target: ${meta.targetLabel}`,
       "Codex returned JSON with an unexpected review shape.",
+      NO_VERDICT_NOTE,
       "",
       `- Validation error: ${validationError}`
     ];
@@ -308,10 +317,10 @@ export function renderNativeReviewResult(result, meta) {
     ""
   ];
 
-  if (stdout) {
+  if (result.noVerdict) {
+    lines.push(result.noVerdict, NO_VERDICT_NOTE);
+  } else if (stdout) {
     lines.push(stdout);
-  } else if (result.status === 0) {
-    lines.push("Codex review completed without any stdout output.");
   } else {
     lines.push("Codex review failed.");
   }
@@ -328,10 +337,12 @@ export function renderNativeReviewResult(result, meta) {
 export function renderTaskResult(parsedResult, meta) {
   const rawOutput = typeof parsedResult?.rawOutput === "string" ? parsedResult.rawOutput : "";
   if (rawOutput) {
-    return rawOutput.endsWith("\n") ? rawOutput : `${rawOutput}\n`;
+    // The note comes first: a progress note alone could be taken for the result.
+    const note = parsedResult.noAnswer ? `${parsedResult.noAnswer}\n\n` : "";
+    return `${note}${rawOutput}${rawOutput.endsWith("\n") ? "" : "\n"}`;
   }
 
-  const message = String(parsedResult?.failureMessage ?? "").trim() || "Codex did not return a final message.";
+  const message = String(parsedResult?.failureMessage ?? "").trim() || parsedResult?.noAnswer || "Codex did not return a final message.";
   return `${message}\n`;
 }
 
